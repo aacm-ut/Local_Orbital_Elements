@@ -329,3 +329,137 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     )
     return normal_form_dict
 end
+
+function compute_scaling_factor(orbit_dict, poincare_section; ORDER=10)
+    x_ref = orbit_dict["x"]
+    t_ref = orbit_dict["t"]
+    c_ref = jacobi_const(x_ref)
+
+    # Creating phase space
+    phase_space = JetSpace(order=ORDER, variables=[:c1, :c2, :c3, :c4])
+    c1, c2, c3, c4 = variables(phase_space)
+    vars = [c1, c2, c3, c4]
+    num_vars = 4
+
+    # Differentiating forward and backward variables for user
+    dx, dz, dvx, dvz = c1, c2, c3, c4  
+    zero_var = zero(dx)
+
+    # Dual state vector
+    xTN = x_ref .+ [dx, zero_var, dz, dvx, zero_var, dvz]
+
+    # Dual energy and variation of dvy
+    Vy_map = dvy_jacobi(xTN, c_ref)
+    xTN[5] = x_ref[5] + Vy_map
+
+    # Integrating Jet until Poincaré section
+    @time solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
+    G_map_rv = solTN.xevents[end, :]
+    T_map = solTN.tevents[end]
+
+    # Transforming G map to 4 dims in complex variables
+    var_idx = [1, 3, 4, 6]
+    G_map = [G_map_rv[i] .- constant_term(G_map_rv[i]) for i in var_idx] .+ 0im  # Complexify G
+
+    # Diagonalize variables 
+    # Energy is a parameter of the STM
+    stm_JC = zeros(4, 4)
+    for row in 1:4
+        for col in 1:4
+            v = zeros(Int, num_vars)
+            v[col] = 1
+            stm_JC[row, col] = stm_JC[row, col] + getcoeff(G_map[row], v) # order 0
+        end
+    end
+
+    # eigval order = [s, u, z1, z1_bar]
+    eig = eigen(stm_JC)
+    eigval_idxs = [argmin(abs.(eig.values)); 
+                   argmax(abs.(eig.values));
+                   argmax(imag.(log.(eig.values))); 
+                   argmin(imag.(log.(eig.values)))]
+    eigval = eig.values[eigval_idxs]
+    eigvec = eig.vectors[:, eigval_idxs]
+
+    # c --> dx dz dvx dvz
+    C_map = eigvec * [c1; c2; c3; c4]
+
+    # dx dz dvx dvz --> c
+    C_map_inv = inverse_map(C_map)
+
+    # Transformation into 1st order normal form
+    F_k = map_composition(C_map_inv, map_composition(G_map, C_map))
+
+    # Iterative C.o.V
+    for k in 2:ORDER
+        c_k = copy(vars)
+        for j in phase_space.coeff_table[k+1]  # j == multi index
+            bj = zeros(ComplexF64, num_vars)
+            for i in 1:4
+                Rij = getcoeff(F_k[i], j)
+                # denom = lambda_i - lambda^j
+                # denom = denom_resonance(i, j, eigval, log_eigval)
+                denom = denom_resonance_jc(i, j, eigval_JC([0, 0, 0, 0, 0]))
+                if abs(denom) > 1e-10
+                    bj[i] = Rij/denom
+                end
+            end
+            monomial = prod(vars.^j)
+            c_k = c_k .- bj .* monomial
+        end
+        
+        c_k_inv = inverse_map(c_k)
+        
+        C_map = map_composition(C_map, c_k)
+        F_k = map_composition(c_k_inv, map_composition(F_k, c_k))
+    end
+
+    C_map_inv = inverse_map(C_map)
+
+    sum_coef_g = zeros(4)
+    sum_coef_t = 0.0
+    max_coef_g = zeros(4)
+    max_coef_t = 0.0
+    for j in phase_space.coeff_table[ORDER + 1]  # j == multi index
+        for i in 1:4 
+            sum_coef_g[i] += abs(getcoeff(G_test[i], j))
+
+            nrm = abs(getcoeff(G_test[i], j))
+            if nrm > max_coef_g[i]
+                max_coef_g[i] = copy(nrm)
+            end
+        end
+        sum_coef_t += abs(getcoeff(T_map, j))
+
+        nrm = abs(getcoeff(T_map, j))
+        if nrm > max_coef_t
+            max_coef_t = copy(nrm)
+        end
+    end
+    println("max_coef_g: $max_coef_g")
+    println("max_coef_t: $max_coef_t\n")
+
+    rho_g = (1e-12 .* (sum_coef_g .^(-1))).^(1.0/ORDER)
+    rho_t = (1e-12 .* (sum_coef_t .^(-1))).^(1.0/ORDER)
+    rho_ = minimum(vcat(rho_g, rho_t))
+    println("Scaling factor with 1e-12 tol: $rho_")
+    println("rho_g: $rho_g")
+    println("rho_t: $rho_t\n")
+
+
+    # rho_g = (max_coef_g .^(-1)).^(1/ORDER)
+    # rho_t = (max_coef_t .^(-1)).^(1/ORDER)
+    # rho_ = minimum(vcat(rho_g, rho_t))
+    # println("Scaling factor (max coef) without tol: $rho_")
+    # println("rho_g: $rho_g")
+    # println("rho_t: $rho_t\n")
+
+
+    rho_g = (1e-12 .* (max_coef_g .^(-1))).^(1.0/ORDER)
+    rho_t = (1e-12 .*( max_coef_t .^(-1))).^(1.0/ORDER)
+    rho_ = minimum(vcat(rho_g, rho_t))
+    println("Scaling factor (max coef) 1e-12 tol: $rho_")
+    println("rho_g: $rho_g")
+    println("rho_t: $rho_t")
+    return nothing
+end
