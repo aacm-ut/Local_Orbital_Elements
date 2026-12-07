@@ -1,0 +1,331 @@
+using DifferentialEquations
+using TaylorIntegration
+using LinearAlgebra
+using ProgressMeter
+using GLMakie
+
+MU = 0.01215058560962404
+EM_KM = 384400
+EM_SECONDS = 27.321661 * 24 * 3600 / (2 * pi)
+EM_DAYS = 27.321661 / (2 * pi)
+
+
+function jacobi_const(x)
+    r1 = ((x[1]+MU)^2 + x[2]^2 + x[3]^2) ^ (1/2)
+    r2 = ((x[1]-(1-MU))^2 + x[2]^2 + x[3]^2) ^ (1/2)
+    return x[1]^2 + x[2]^2 + 2*(1-MU)/r1 + 2*MU/r2 - (x[4]^2 + x[5]^2 + x[6]^2)
+end
+
+
+const M1  = 1 - MU
+const M2  = MU
+@taylorize function crtbp_eq!(dx, x, p, t)
+    xmu = MU + x[1]            # x + mu
+    xm1 = M1 - x[1]      # (1 - mu) - x
+    y2  = x[2]^2
+    z2  = x[3]^2
+
+    r1sq = ((xmu^2) + y2) + z2
+    r2sq = ((xm1^2) + y2) + z2
+
+    r1_3 = r1sq^1.5            # r1^3
+    r2_3 = r2sq^1.5            # r2^3
+
+    c1 = M1 / r1_3
+    c2 = M2 / r2_3
+
+    dx[1] = x[4]
+    dx[2] = x[5]
+    dx[3] = x[6]
+    dx[4] = (((x[1] + (2 * x[5])) - (c1 * xmu)) + (c2 * xm1))
+    dx[5] = (((x[2] - (2 * x[4])) - (c1 * x[2])) - (c2 * x[2]))
+    dx[6] = -((c1 * x[3]) + (c2 * x[3]))
+    return dx
+end
+
+
+function dvy_jacobi(x, C)
+    # vy_new = sqrt(C + vy^2 - C_new)
+    dvy_new = sign(x[5]) * sqrt(jacobi_const(x) + x[5]^2 - C) - x[5]
+    return dvy_new
+end
+
+
+function y_section(dx, x, p, t)
+    vy_ = constant_term(constant_term(x[5]))
+    if vy_ > zero(typeof(vy_))
+        return (false, x[2])
+    else # Only stop at vy < 0
+        return (true, x[2])
+    end
+end
+
+
+function map_composition(A, B)
+    return [evaluate(a, B) for a in A]
+end
+
+
+function denom_resonance_jc(i, j, eigval)
+    log_li = log(eigval[i])
+    log_lj = dot(j[1:4], log.(eigval))
+    if abs(log_li - log_lj) < 1e-10
+        return 0+0im
+    else
+        return eigval[i] - exp(log_lj)
+    end
+end
+
+
+function param_matrix_mult(A, B)
+    row_a, col_a = size(A)
+    row_b, col_b = size(B)
+    if abs(col_a - row_b) > 0
+        println("Matrices of incompatible size ($(size(A)) and $(size(B)))")
+        return nothing
+    end
+    zero_var = zero(A[1, 1] + B[1, 1])
+    C = zeros(row_a, col_b) .* (zero_var + 0im)
+    for i in 1:row_a
+        for j in 1:col_b
+            C[i, j] += sum(A[i, :] .* B[:, j])
+        end
+    end
+    return C
+end
+
+
+function eigendecomp_energy(stm_JC, vars; ORDER=10)
+    c1, c2, c3, c4, dJC = vars
+    zero_var = zero(c1)
+    eig = eigen(stm_JC([0, 0, 0, 0, 0]))
+    lvec = inv(eig.vectors)  
+    WAV = param_matrix_mult(lvec, param_matrix_mult(stm_JC, eig.vectors))
+    
+    # eigval order = [s, u, z1, z1_bar]
+    eigval_idxs = [argmin(abs.(eig.values)); 
+                   argmax(abs.(eig.values));
+                   argmax(imag.(log.(eig.values))); 
+                   argmin(imag.(log.(eig.values)))]
+    
+    eigval = zeros(4) .* (zero_var + 0.0im)
+    eigvec = zeros(4, 4) .* (zero_var + 0.0im)
+    for (j, idx) in enumerate(eigval_idxs)
+        a11 = WAV[idx, idx]
+        a21 = WAV[1:end .!= idx, idx]
+        a12 = WAV[idx, 1:end .!= idx]
+        a22 = WAV[1:end .!= idx, 1:end .!= idx]
+        # [f1; f2; f3] = f([c1; c2; c3](dJC), dJC) = 0
+        f = a21 + (a22 - a11 .* I(3)) * [c1; c2; c3] - [c1; c2; c3] * a12' * [c1; c2; c3]
+        # df = a22 - a11 .* I(3) - [c1; c2; c3] * a12'
+        df = zeros(3, 3) .+ 0.0im  # .* (zero_var + 0im)
+        for row in 1:3
+            for col in 1:3
+                v = zeros(Int, length(vars))
+                v[col] = 1
+                df[row, col] = getcoeff(f[row], v)
+            end
+        end
+    
+        # Solve for implicit z(dJC)
+        z_k = -inv(df) * [getcoeff(f[i], [0, 0, 0, 0, 1])*dJC for i in 1:3]
+        z_JC = z_k  # order 1
+        for k in 2:ORDER
+            f_k = map_composition(f, [z_JC; zero_var; dJC])
+            z_k = -inv(df) * [getcoeff(f_k[i], [0, 0, 0, 0, k])*dJC^k for i in 1:3]
+            z_JC = z_JC .+ z_k
+        end
+        # println(map_composition(f, [z_JC; zero_var; dJC]))
+    
+        # eigenpair as function of energy
+        eigval[j] = a11 + a12' * z_JC
+        eigvec[:, j] = eig.vectors[:, idx] + eig.vectors[:, 1:end .!= idx] * z_JC
+    end
+    return eigval, eigvec
+end
+
+
+function computeNF_section(orbit_dict, poincare_section; ORDER=10)
+    x_ref = orbit_dict["x"]
+    t_ref = orbit_dict["t"]
+    c_ref = jacobi_const(x_ref)
+
+    # Creating phase space
+    phase_space = JetSpace(order=ORDER, variables=[:c1, :c2, :c3, :c4, :dJC])
+    c1, c2, c3, c4, dJC = variables(phase_space)
+    vars = [c1, c2, c3, c4, dJC]
+    num_vars = 5
+
+    # Differentiating forward and backward variables for user
+    dx, dz, dvx, dvz = c1, c2, c3, c4  
+    zero_var = zero(dx)
+
+    # Dual state vector
+    xTN = x_ref .+ [dx, zero_var, dz, dvx, zero_var, dvz]
+
+    # Dual energy and variation of dvy
+    cTN = c_ref + dJC
+    Vy_map = dvy_jacobi(xTN, cTN)
+    xTN[5] = x_ref[5] + Vy_map
+
+    # Integrating Jet until Poincaré section
+    @time solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
+    G_map_rv = solTN.xevents[end, :]
+    T_map = solTN.tevents[end]
+
+    # Transforming G map to 4 dims in complex variables
+    var_idx = [1, 3, 4, 6]
+    G_map = [G_map_rv[i] .- constant_term(G_map_rv[i]) for i in var_idx]
+    G_map = [G_map; dJC] .+ 0im  # Complexify G
+
+    # Compute periodic orbit family as a function of energy dJC
+    # fam_map(x(dJC)) = 0 implicit function
+    fam_map = G_map_rv[1:6] - [c1, zero_var, c2, c3, Vy_map, c4] - x_ref  # == 0
+    Dfam = zeros(4, 4)
+    for row in 1:4
+        for col in 1:4
+            v = zeros(Int, num_vars)
+            v[col] = 1
+            Dfam[row, col] = getcoeff(fam_map[var_idx[row]], v)
+        end
+    end
+
+    H = [1.0 0.0 0.0 0.0; 
+        0.0 0.0 0.0 0.0; 
+        0.0 1.0 0.0 0.0; 
+        0.0 0.0 1.0 0.0; 
+        0.0 0.0 0.0 0.0; 
+        0.0 0.0 0.0 1.0;]
+
+    x_fam_k = -H * inv(Dfam) * [getcoeff(fam_map[k], [0, 0, 0, 0, 1])*dJC for k in var_idx]
+    dx_fam = x_fam_k  # order 1
+
+    for k in 2:ORDER
+        fam_map_k_1 = map_composition(fam_map, [H' * dx_fam; dJC])
+        x_fam_k = -H * inv(Dfam) * [getcoeff(fam_map_k_1[i], [0, 0, 0, 0, k])*dJC^k for i in var_idx]
+        dx_fam = dx_fam .+ x_fam_k
+    end
+
+    # G_map   = G_map(s, dJC)   = \phi(x_ref + s + vy(s, dJC), T(s, dJC)) - x_ref
+    G_map = map_composition(G_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC]) - [H' * dx_fam; zero_var]
+    T_map = evaluate(T_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC])
+    Vy_map = evaluate(Vy_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC])
+    DX_map = dx_fam .+ [dx; zero_var; dz; dvx; Vy_map; dvz]  # from xi, dJC to dx
+
+    # Diagonalize variables 
+    # Energy is a parameter of the STM
+    stm_JC = zeros(4, 4) .* zero_var
+    for row in 1:4
+        for col in 1:4
+            v = zeros(Int, num_vars)
+            v[col] = 1
+            stm_JC[row, col] = stm_JC[row, col] + getcoeff(G_map[row], v) # order 0
+            for k in 1:ORDER-1
+                v[end] = Int(k)
+                stm_JC[row, col] = stm_JC[row, col] + getcoeff(G_map[row], v) * dJC^k
+            end
+        end
+    end
+
+    # Eigendecomposition (order is [s, u, z, z_bar])
+    eigval_JC, eigvec_JC = eigendecomp_energy(stm_JC, vars; ORDER=ORDER)
+
+    # Create Map between nomalized and phase space variables
+    rho = 9.19682074060983352e-03  # Scaling factor
+
+    # c --> dx dz dvx dvz
+    C_map = [rho .* eigvec_JC * [c1; c2; c3; c4]; (1+0im)*dJC]
+
+    # dx dz dvx dvz --> c
+    C_map_inv = inverse_map(C_map)
+
+    # Transformation into 1st order normal form
+    F_k = map_composition(C_map_inv, map_composition(G_map, C_map))
+
+    # Iterative C.o.V
+    for k in 2:ORDER
+        c_k = copy(vars)
+        for j in phase_space.coeff_table[k+1]  # j == multi index
+            bj = zeros(ComplexF64, num_vars)
+            for i in 1:4
+                Rij = getcoeff(F_k[i], j)
+                # denom = lambda_i - lambda^j
+                # denom = denom_resonance(i, j, eigval, log_eigval)
+                denom = denom_resonance_jc(i, j, eigval_JC([0, 0, 0, 0, 0]))
+                if abs(denom) > 1e-10
+                    bj[i] = Rij/denom
+                end
+            end
+            monomial = prod(vars.^j)
+            c_k = c_k .- bj .* monomial
+        end
+        
+        c_k_inv = inverse_map(c_k)
+        
+        C_map = map_composition(C_map, c_k)
+        F_k = map_composition(c_k_inv, map_composition(F_k, c_k))
+    end
+
+    C_map_inv = inverse_map(C_map)
+
+    # Time map in normal coord.
+    T_k = evaluate(T_map .+ 0.0im, C_map)
+
+    # compute lambda = F_k[3] / c3 and substitute for action coords.
+    F_loe = zero_var .* zeros(5)
+    T_loe = t_ref + zero_var
+    lambda_map = zero_var
+    for k in 1:ORDER
+        for j in phase_space.coeff_table[k+1]  # j == multi index
+            # Transform z z_bar = I
+            new_j = copy(j)
+            if j[3] == j[4]
+                new_j[4] = 0
+                monomial = prod(vars.^new_j)
+                coef = getcoeff(F_k[1], j)
+                F_loe[1] = F_loe[1] .+ real(coef) .* monomial
+                coef = getcoeff(F_k[2], j)
+                F_loe[2] = F_loe[2] .+ real(coef) .* monomial
+                coef = getcoeff(T_k, j)
+                T_loe = T_loe .+ coef .* monomial
+            end
+
+            # Compute lambda
+            new_j = copy(j)
+            coef = getcoeff(F_k[3], j)
+            if j[3] > 0
+                new_j[3] -= 1
+            end
+            if new_j[3] == new_j[4]
+                new_j[4] = 0
+                monomial = prod(vars.^new_j)
+                lambda_map = lambda_map .+ coef .* monomial
+            end
+        end
+    end
+
+    # Twist map 
+    w = real(log(lambda_map) ./ 1im)
+
+    F_loe[3] = c3
+    F_loe[4] = c4 + w
+    F_loe[5] = dJC
+
+    normal_form_dict = Dict(
+        "phase_space" => phase_space,
+        "F_k" => F_k,
+        "T_k" => T_k,
+        "F_loe" => F_loe,
+        "T_loe" => T_loe,
+        "T_map" => T_map,
+        "C_map" => C_map,
+        "C_map_inv" => C_map_inv,
+        "eigval_JC" => eigval_JC,
+        "eigvec_JC" => eigvec_JC,
+        "DX_map" => DX_map,
+        "x_ref" => x_ref,
+        "t_ref" => t_ref,
+        "c_ref" => c_ref,
+    )
+    return normal_form_dict
+end

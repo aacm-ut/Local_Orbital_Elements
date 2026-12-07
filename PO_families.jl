@@ -287,6 +287,72 @@ function l45_emerging_families(family_type, mu, lpoint, num_orbits, d_arc_multip
 end
 
 
+function primary_emerging_families(ds, mu, num_orbits; dir=1, max_update_norm=1e-2)
+    # Compute the primary emerging families of periodic orbits
+    orbit_list = zeros(7, num_orbits)
+    
+    vy0 = dir * sqrt(mu/1e-2)
+    vy1 = dir * sqrt(mu/(1e-2+ds))
+    T0 = 2pi * 1e-2 / abs(vy0)
+
+    initial_guess = [(1-mu+1e-2); 0.0; 0.0; 0.0; vy0; 0.0; T0;]
+    family_growth_dir = [ds; 0.0; 0.0; 0.0; vy1-vy0; 0.0;]
+    t_n = initial_guess[7]
+    x_n = initial_guess[1:6]
+    
+    d_arc = norm(family_growth_dir)
+    family_growth_dir /= norm(family_growth_dir)
+    progress_bar = Progress(num_orbits)
+
+    # Continuation
+    for i in 1:num_orbits
+        iteration = 0 
+        
+        # Newton-Rapshon method
+        A = zeros(6, 7)
+        b = ones(6)
+        row_idxs = [2, 4]  # enforce yf and vxf = 0
+        col_idxs = [5, 7]  # correct vy and period
+        while norm(b[row_idxs]) > 1e-8
+            iteration += 1
+            if iteration > 20
+                println("Continuation diverged")
+                return orbit_list
+            end
+            stm, xf = computeSTM(0, t_n, x_n, mu)
+            A = hcat(stm - I(6), CR3BPdynamics(xf, mu, 0))
+            b = -xf + x_n
+            if norm(b) > 1.5
+                println("Continuation diverged")
+                return orbit_list
+            end
+            dx = A[row_idxs, col_idxs] \ b[row_idxs]
+            if norm(dx) > max_update_norm
+                dx *= max_update_norm / norm(dx)
+            end
+            x_n[col_idxs[1:end-1]] += dx[1:end-1]
+            t_n += dx[end]
+        end
+        
+        # Correct the period
+        orbit_list[:, i] = [x_n; t_n]
+
+        # Grow step size
+        dt_ = 0.0
+        if i > 1
+            # family_growth_dir = update_family_direction(orbit_list[1:6, i], orbit_list[7, i], family_growth_dir, mu)
+            family_growth_dir = orbit_list[1:6, i] - orbit_list[1:6, i-1]
+            family_growth_dir /= norm(family_growth_dir)
+            dt_ = orbit_list[7, i] - orbit_list[7, i-1]
+        end
+        next!(progress_bar)
+
+        x_n = x_n + d_arc * family_growth_dir
+        t_n = t_n + dt_
+    end
+    return orbit_list
+end
+
 
 function continue_family(orbit_list, num_orbits, mu, ds=nothing, n_arcs=1, max_update_norm=1e-2, closed_orbit_limit=1e-10)
     # Continue computation of an existing family
