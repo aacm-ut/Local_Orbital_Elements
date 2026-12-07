@@ -212,6 +212,81 @@ function libration_emerging_families(family_type, mu, lpoint, num_orbits, d_arc_
     return orbit_list
 end
 
+function l45_emerging_families(family_type, mu, lpoint, num_orbits, d_arc_multiplier)
+    # Compute the libration emerging families of periodic orbits
+    orbit_list = zeros(7, num_orbits)
+    initial_guess = initial_linear_guess(lpoint, mu)
+    family_growth_dir = zeros(6)
+    t_n = 0
+    lpts = computeLpts(mu)
+    x_n = [lpts[lpoint]; zeros(3)]
+    if family_type == "Planar"
+        family_growth_dir = initial_guess[1:6, 1]
+        t_n = 2 * initial_guess[7, 1]
+    elseif family_type == "Vertical"
+        family_growth_dir = initial_guess[1:6, 2]
+        t_n = 2 * initial_guess[7, 2]
+    else
+        println("Error: undefined family.")
+        return nothing
+    end
+    d_arc = norm(family_growth_dir)
+    family_growth_dir /= norm(family_growth_dir)
+    progress_bar = Progress(num_orbits)
+
+    # Continuation
+    for i in 1:num_orbits
+        x_n = x_n + d_arc * family_growth_dir
+        rel_vx = 1
+        iteration = 0 
+        
+        # Newton-Rapshon method
+        A = zeros(6, 7)
+        b = ones(6)
+        row_idxs = [0]
+        col_idxs = [0]
+        sym = I(6)
+        if family_type == "Vertical"
+            row_idxs = [1,2,4,5,6]
+            col_idxs = [1,2,4,5,7]
+            sym = Diagonal([1.0, 1.0, -1.0, 1.0, 1.0, -1.0])
+        else
+            row_idxs = [1,4,5]
+            col_idxs = [4,5,7]
+        end
+        while norm(b[row_idxs]) > 1e-12
+            iteration += 1
+            if iteration > 20
+                println("Continuation diverged")
+                return orbit_list
+            end
+            stm, xf = computeSTM(0, t_n, x_n, mu)
+            A = hcat(stm - sym, CR3BPdynamics(xf, mu, 0))
+            b = -xf + sym*x_n
+            dx = A[row_idxs, col_idxs] \ b[row_idxs]
+            x_n[col_idxs[1:end-1]] += dx[1:end-1]
+            t_n += dx[end]
+        end
+        
+        # Correct the period
+        orbit_list[:, i] = [x_n; t_n]
+        if family_type == "Vertical"  # Correct period of Vertical family
+            orbit_list[7, i] *= 2
+        end
+
+        # Grow step size
+        if i == 5
+            d_arc *= d_arc_multiplier
+        end
+        if i > 1
+            family_growth_dir = update_family_direction(orbit_list[1:6, i], orbit_list[7, i], family_growth_dir, mu)
+        end
+        next!(progress_bar)
+    end
+    return orbit_list
+end
+
+
 
 function continue_family(orbit_list, num_orbits, mu, ds=nothing, n_arcs=1, max_update_norm=1e-2, closed_orbit_limit=1e-10)
     # Continue computation of an existing family
