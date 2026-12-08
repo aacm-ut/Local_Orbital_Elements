@@ -399,7 +399,7 @@ function compute_scaling_factor(orbit_dict, poincare_section; ORDER=10)
                 Rij = getcoeff(F_k[i], j)
                 # denom = lambda_i - lambda^j
                 # denom = denom_resonance(i, j, eigval, log_eigval)
-                denom = denom_resonance_jc(i, j, eigval_JC([0, 0, 0, 0, 0]))
+                denom = denom_resonance_jc(i, j, eigval)
                 if abs(denom) > 1e-10
                     bj[i] = Rij/denom
                 end
@@ -416,50 +416,116 @@ function compute_scaling_factor(orbit_dict, poincare_section; ORDER=10)
 
     C_map_inv = inverse_map(C_map)
 
+    # Time map in normal coord.
+    T_k = evaluate(T_map .+ 0.0im, C_map)
+
     sum_coef_g = zeros(4)
     sum_coef_t = 0.0
     max_coef_g = zeros(4)
     max_coef_t = 0.0
     for j in phase_space.coeff_table[ORDER + 1]  # j == multi index
         for i in 1:4 
-            sum_coef_g[i] += abs(getcoeff(G_test[i], j))
+            sum_coef_g[i] += abs(getcoeff(F_k[i], j))
 
-            nrm = abs(getcoeff(G_test[i], j))
+            nrm = abs(getcoeff(F_k[i], j))
             if nrm > max_coef_g[i]
                 max_coef_g[i] = copy(nrm)
             end
         end
-        sum_coef_t += abs(getcoeff(T_map, j))
+        sum_coef_t += abs(getcoeff(T_k, j))
 
-        nrm = abs(getcoeff(T_map, j))
+        nrm = abs(getcoeff(T_k, j))
         if nrm > max_coef_t
             max_coef_t = copy(nrm)
         end
     end
+    println("sum_coef_g: $sum_coef_g")
+    println("sum_coef_t: $sum_coef_t\n")
     println("max_coef_g: $max_coef_g")
     println("max_coef_t: $max_coef_t\n")
 
-    rho_g = (1e-12 .* (sum_coef_g .^(-1))).^(1.0/ORDER)
-    rho_t = (1e-12 .* (sum_coef_t .^(-1))).^(1.0/ORDER)
+    rho_g = (1e-16 .* (sum_coef_g .^(-1))).^(1.0/ORDER)
+    rho_t = (1e-16 .* (sum_coef_t .^(-1))).^(1.0/ORDER)
     rho_ = minimum(vcat(rho_g, rho_t))
-    println("Scaling factor with 1e-12 tol: $rho_")
-    println("rho_g: $rho_g")
-    println("rho_t: $rho_t\n")
-
-
-    # rho_g = (max_coef_g .^(-1)).^(1/ORDER)
-    # rho_t = (max_coef_t .^(-1)).^(1/ORDER)
-    # rho_ = minimum(vcat(rho_g, rho_t))
-    # println("Scaling factor (max coef) without tol: $rho_")
-    # println("rho_g: $rho_g")
-    # println("rho_t: $rho_t\n")
-
-
-    rho_g = (1e-12 .* (max_coef_g .^(-1))).^(1.0/ORDER)
-    rho_t = (1e-12 .*( max_coef_t .^(-1))).^(1.0/ORDER)
-    rho_ = minimum(vcat(rho_g, rho_t))
-    println("Scaling factor (max coef) 1e-12 tol: $rho_")
     println("rho_g: $rho_g")
     println("rho_t: $rho_t")
+    println("Scaling factor with 1e-16 tol: $rho_\n")
+
+    rho_g = (1e-16 .* (max_coef_g .^(-1))).^(1.0/ORDER)
+    rho_t = (1e-16 .*( max_coef_t .^(-1))).^(1.0/ORDER)
+    rho_ = minimum(vcat(rho_g, rho_t))
+    println("rho_g: $rho_g")
+    println("rho_t: $rho_t")
+    println("Scaling factor (max coef) 1e-16 tol: $rho_")
     return nothing
+end
+
+
+function prop_loe(NF, loe_p, d_phi)
+    eigval_JC = NF["eigval_JC"]
+    s, u, I, theta, delta_C, phi = loe_p
+    w_s = real(log(eigval_JC[2](loe_p[1:5])))  # > 0
+    w_c = imag(log(eigval_JC[3](loe_p[1:5])))
+    return [s*exp(-w_s * d_phi / (2*pi));
+            u*exp(w_s * d_phi / (2*pi));
+            I;
+            theta + w_c * d_phi / (2*pi);
+            delta_C;
+            phi + d_phi]
+end
+
+
+function x2loe(NF, x)
+    DX_map = NF["DX_map"]
+    T_map = NF["T_map"]
+    C_map_inv = NF["C_map_inv"]
+    # Event handling
+    function y_zero_local(x,t,integrator)
+        return -x[2] * sign(t)
+    end 
+    affect!(integrator) = terminate!(integrator)
+    y_zero_cb_local = ContinuousCallback(y_zero_local, affect!, nothing)
+    # Propagate to section
+    int_time = 2*t_ref
+    if x[2] < 0 
+        int_time *= -1
+    end
+    prob = ODEProblem(crtbp_eq!, x, [0.0, int_time], MU) # create the ODE problem
+    sol = solve(prob, Vern9(), abstol=1e-14, reltol=1e-14, callback=y_zero_cb_local) # integrate with the callback function
+    # Compute diff to reference in Local coordinates
+    d_JC = jacobi_const(x) - c_ref
+    xi = sol.u[end] - x_ref - DX_map([0.0, 0.0, 0.0, 0.0, d_JC])
+    var_ = vcat(xi[[1,3,4,6]], [d_JC])
+    dphi = -2*pi * sol.t[end] / T_map(var_)
+    # println("\nx2loe: x = $x var_p = $var_ sol.t = $(sol.t[end]) T = $(T_map(var_)) dphi = $dphi\n")
+    # Transform into LOE at section
+    c_p = C_map_inv(var_)
+    loe_p = real([c_p[1], c_p[2], c_p[3] * c_p[4], atan(imag(c_p[3]), real(c_p[3])), c_p[5], 0.0])
+    # Propagate LOE from Section back to time t
+    loe_t = prop_loe(NF, loe_p, dphi)
+    return loe_t
+end
+
+
+function loe2x(NF, loe)
+    C_map = NF["C_map"]
+    DX_map = NF["DX_map"]
+    T_map = NF["T_map"]
+    # Propagate back to section in simple dynamics
+    loe_p = prop_loe(NF, loe, -loe[6])
+    s_p, u_p, I_p, theta_p, delta_C, _ = loe_p
+    c_p = [s_p, u_p, sqrt(I_p)*exp(1im*theta_p), sqrt(I_p)*exp(-1im*theta_p), delta_C]
+
+    # Transform into local coordinates
+    var_ = C_map(c_p)  # [dx, dz, dvx, dvz, dJC]
+    dx0 = DX_map(var_)
+    t_ = loe[6] * real(T_map(var_)) / (2*pi)
+    if abs(t_) < 1e-12
+        return real(x_ref .+ dx0)
+    end
+    
+    # Propagate back to time t
+    prob = ODEProblem(crtbp_eq!, x_ref .+ dx0, [0.0, t_], MU) # create the ODE problem
+    sol = solve(prob, Vern9(), abstol=1e-14, reltol=1e-14) # integrate with the callback function
+    return real(sol.u[end][1:6])
 end
