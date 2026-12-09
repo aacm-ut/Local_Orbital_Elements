@@ -1,3 +1,4 @@
+using ThreeBodyProblem
 using DifferentialEquations
 using TaylorIntegration
 using LinearAlgebra
@@ -8,6 +9,24 @@ MU = 0.01215058560962404
 EM_KM = 384400
 EM_SECONDS = 27.321661 * 24 * 3600 / (2 * pi)
 EM_DAYS = 27.321661 / (2 * pi)
+
+
+struct NormalForm_PO
+    x_ref::Vector{Float64}
+    t_ref::Float64
+    c_ref::Float64
+    phase_space::JetSpace
+    F_loe::Vector{TaylorN{ComplexF64}}
+    T_loe::TaylorN{ComplexF64}
+    F_k::Vector{TaylorN{ComplexF64}}
+    T_map::TaylorN{ComplexF64}
+    C_map::Vector{TaylorN{ComplexF64}}
+    C_map_inv::Vector{TaylorN{ComplexF64}}
+    DX_map::Vector{TaylorN{ComplexF64}}
+    eigval::Vector{TaylorN{ComplexF64}}
+    eigvec::Matrix{TaylorN{ComplexF64}}
+    rho::Float64
+end
 
 
 function jacobi_const(x)
@@ -43,11 +62,28 @@ const M2  = MU
     return dx
 end
 
+function computeSTM(t0, tf, x0, mu)
+    x0_aug = vcat(x0, reshape(I(6), 36, 1))
+    prob_stm = ODEProblem(CR3BPstm!, x0_aug, [t0, tf], mu) # create the ODE problem
+    sol_stm = solve(prob_stm, Vern9(), abstol=1e-12, reltol=1e-12) # integrate with the callback function
+    xf_aug = sol_stm.u[end]
+    xf = xf_aug[1:6]
+    stm = reshape(xf_aug[7:42], 6, 6)
+    return stm, xf
+end
+
 
 function dvy_jacobi(x, C)
     # vy_new = sqrt(C + vy^2 - C_new)
     dvy_new = sign(x[5]) * sqrt(jacobi_const(x) + x[5]^2 - C) - x[5]
     return dvy_new
+end
+
+
+function dvz_jacobi(x, C)
+    # vz_new = sqrt(C + vz^2 - C_new)
+    dvz_new = sign(x[6]) * sqrt(jacobi_const(x) + x[6]^2 - C) - x[6]
+    return dvz_new
 end
 
 
@@ -57,6 +93,16 @@ function y_section(dx, x, p, t)
         return (false, x[2])
     else # Only stop at vy < 0
         return (true, x[2])
+    end
+end
+
+
+function z_section(dx, x, p, t)
+    vz_ = constant_term(constant_term(x[6]))
+    if vz_ > zero(typeof(vz_))
+        return (false, x[3])
+    else # Only stop at vz < 0
+        return (true, x[3])
     end
 end
 
@@ -231,7 +277,8 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     eigval_JC, eigvec_JC = eigendecomp_energy(stm_JC, vars; ORDER=ORDER)
 
     # Create Map between nomalized and phase space variables
-    rho = 9.19682074060983352e-03  # Scaling factor
+    # rho = 9.19682074060983352e-03  # Scaling factor
+    rho = compute_scaling_factor(orbit_dict, poincare_section, 1e-12; ORDER=ORDER)
 
     # c --> dx dz dvx dvz
     C_map = [rho .* eigvec_JC * [c1; c2; c3; c4]; (1+0im)*dJC]
@@ -311,26 +358,13 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     F_loe[4] = c4 + w
     F_loe[5] = dJC
 
-    normal_form_dict = Dict(
-        "phase_space" => phase_space,
-        "F_k" => F_k,
-        "T_k" => T_k,
-        "F_loe" => F_loe,
-        "T_loe" => T_loe,
-        "T_map" => T_map,
-        "C_map" => C_map,
-        "C_map_inv" => C_map_inv,
-        "eigval_JC" => eigval_JC,
-        "eigvec_JC" => eigvec_JC,
-        "DX_map" => DX_map,
-        "x_ref" => x_ref,
-        "t_ref" => t_ref,
-        "c_ref" => c_ref,
-    )
-    return normal_form_dict
+    nf = NormalForm_PO(x_ref, t_ref, c_ref, 
+    phase_space, F_loe, T_loe, F_k, T_map, C_map, C_map_inv, DX_map, eigval_JC, eigvec_JC, rho)
+    return nf
 end
 
-function compute_scaling_factor(orbit_dict, poincare_section; ORDER=10)
+
+function compute_scaling_factor(orbit_dict, poincare_section, tol; ORDER=10)
     x_ref = orbit_dict["x"]
     t_ref = orbit_dict["t"]
     c_ref = jacobi_const(x_ref)
@@ -353,7 +387,7 @@ function compute_scaling_factor(orbit_dict, poincare_section; ORDER=10)
     xTN[5] = x_ref[5] + Vy_map
 
     # Integrating Jet until Poincaré section
-    @time solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
+    solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
     G_map_rv = solTN.xevents[end, :]
     T_map = solTN.tevents[end]
 
@@ -439,30 +473,15 @@ function compute_scaling_factor(orbit_dict, poincare_section; ORDER=10)
             max_coef_t = copy(nrm)
         end
     end
-    println("sum_coef_g: $sum_coef_g")
-    println("sum_coef_t: $sum_coef_t\n")
-    println("max_coef_g: $max_coef_g")
-    println("max_coef_t: $max_coef_t\n")
 
-    rho_g = (1e-16 .* (sum_coef_g .^(-1))).^(1.0/ORDER)
-    rho_t = (1e-16 .* (sum_coef_t .^(-1))).^(1.0/ORDER)
-    rho_ = minimum(vcat(rho_g, rho_t))
-    println("rho_g: $rho_g")
-    println("rho_t: $rho_t")
-    println("Scaling factor with 1e-16 tol: $rho_\n")
-
-    rho_g = (1e-16 .* (max_coef_g .^(-1))).^(1.0/ORDER)
-    rho_t = (1e-16 .*( max_coef_t .^(-1))).^(1.0/ORDER)
-    rho_ = minimum(vcat(rho_g, rho_t))
-    println("rho_g: $rho_g")
-    println("rho_t: $rho_t")
-    println("Scaling factor (max coef) 1e-16 tol: $rho_")
-    return nothing
+    rho_g = (tol .* (sum_coef_g .^(-1))).^(1.0/ORDER)
+    rho_t = (tol .* (sum_coef_t .^(-1))).^(1.0/ORDER)
+    return minimum(vcat(rho_g, rho_t))
 end
 
 
 function prop_loe(NF, loe_p, d_phi)
-    eigval_JC = NF["eigval_JC"]
+    eigval_JC = NF.eigval
     s, u, I, theta, delta_C, phi = loe_p
     w_s = real(log(eigval_JC[2](loe_p[1:5])))  # > 0
     w_c = imag(log(eigval_JC[3](loe_p[1:5])))
@@ -476,9 +495,6 @@ end
 
 
 function x2loe(NF, x)
-    DX_map = NF["DX_map"]
-    T_map = NF["T_map"]
-    C_map_inv = NF["C_map_inv"]
     # Event handling
     function y_zero_local(x,t,integrator)
         return -x[2] * sign(t)
@@ -494,12 +510,12 @@ function x2loe(NF, x)
     sol = solve(prob, Vern9(), abstol=1e-14, reltol=1e-14, callback=y_zero_cb_local) # integrate with the callback function
     # Compute diff to reference in Local coordinates
     d_JC = jacobi_const(x) - c_ref
-    xi = sol.u[end] - x_ref - DX_map([0.0, 0.0, 0.0, 0.0, d_JC])
+    xi = sol.u[end] - x_ref - NF.DX_map([0.0, 0.0, 0.0, 0.0, d_JC])
     var_ = vcat(xi[[1,3,4,6]], [d_JC])
-    dphi = -2*pi * sol.t[end] / T_map(var_)
+    dphi = -2*pi * sol.t[end] / NF.T_map(var_)
     # println("\nx2loe: x = $x var_p = $var_ sol.t = $(sol.t[end]) T = $(T_map(var_)) dphi = $dphi\n")
     # Transform into LOE at section
-    c_p = C_map_inv(var_)
+    c_p = NF.C_map_inv(var_)
     loe_p = real([c_p[1], c_p[2], c_p[3] * c_p[4], atan(imag(c_p[3]), real(c_p[3])), c_p[5], 0.0])
     # Propagate LOE from Section back to time t
     loe_t = prop_loe(NF, loe_p, dphi)
@@ -508,18 +524,15 @@ end
 
 
 function loe2x(NF, loe)
-    C_map = NF["C_map"]
-    DX_map = NF["DX_map"]
-    T_map = NF["T_map"]
     # Propagate back to section in simple dynamics
     loe_p = prop_loe(NF, loe, -loe[6])
     s_p, u_p, I_p, theta_p, delta_C, _ = loe_p
     c_p = [s_p, u_p, sqrt(I_p)*exp(1im*theta_p), sqrt(I_p)*exp(-1im*theta_p), delta_C]
 
     # Transform into local coordinates
-    var_ = C_map(c_p)  # [dx, dz, dvx, dvz, dJC]
-    dx0 = DX_map(var_)
-    t_ = loe[6] * real(T_map(var_)) / (2*pi)
+    var_ = NF.C_map(c_p)  # [dx, dz, dvx, dvz, dJC]
+    dx0 = NF.DX_map(var_)
+    t_ = loe[6] * real(NF.T_map(var_)) / (2*pi)
     if abs(t_) < 1e-12
         return real(x_ref .+ dx0)
     end
