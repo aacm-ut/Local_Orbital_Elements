@@ -26,6 +26,7 @@ struct NormalForm_PO
     eigval::Vector{TaylorN{ComplexF64}}
     eigvec::Matrix{TaylorN{ComplexF64}}
     rho::Float64
+    spectrum_type::Int64  # == number of center-type motion (0, 1 or 2)
 end
 
 
@@ -62,10 +63,10 @@ const M2  = MU
     return dx
 end
 
-function computeSTM(t0, tf, x0, mu)
+function computeSTM(t0, tf, x0, mu; tol=1e-12)
     x0_aug = vcat(x0, reshape(I(6), 36, 1))
     prob_stm = ODEProblem(CR3BPstm!, x0_aug, [t0, tf], mu) # create the ODE problem
-    sol_stm = solve(prob_stm, Vern9(), abstol=1e-12, reltol=1e-12) # integrate with the callback function
+    sol_stm = solve(prob_stm, Vern9(), abstol=tol, reltol=tol) # integrate with the callback function
     xf_aug = sol_stm.u[end]
     xf = xf_aug[1:6]
     stm = reshape(xf_aug[7:42], 6, 6)
@@ -141,18 +142,71 @@ function param_matrix_mult(A, B)
 end
 
 
+function spectrum_type(eigval)
+    """
+    Identifies the spectrum type of a monodromy matrix (0: s x s; 1: s x c; 2: c x c)
+    """
+    type = 0  # saddle x saddle
+    if abs(imag(eigval[1])) > 1e-6
+        type += 1  # One center detected
+    end
+    inv_i = argmin(abs.(eigval .- 1/eigval[1]))
+    eval = eigval[setdiff(eachindex(eigval), [1, inv_i])]
+    if abs(imag(eval[1])) > 1e-6
+        type += 1  # One center detected
+    end
+
+    eigval_idxs = zeros(4)
+    if type === 0  # Saddle x Saddle
+        # eigval order = [s1, u1, s2, u2]
+        s1_idx = argmin(abs.(eigval))
+        u1_idx = argmax(abs.(eigval))
+        eval = eigval[setdiff(eachindex(eigval), [s1_idx, u1_idx])]
+        s2_ = argmin(abs.(eval))
+        s2_idx = argmin(abs.(eigval .- eval[s2_]))
+        u2_ = argmax(abs.(eval))
+        u2_idx = argmin(abs.(eigval .- eval[u2_]))
+        eigval_idxs = [s1_idx; 
+                       u1_idx;
+                       s2_idx; 
+                       u2_idx]
+
+    elseif type === 1  # Saddle x Center
+        # eigval order = [s, u, z1, z1_bar]
+        eigval_idxs = [argmin(abs.(eigval)); 
+                       argmax(abs.(eigval));
+                       argmax(imag.(log.(eigval))); 
+                       argmin(imag.(log.(eigval)))]
+
+    else  # Center x Center
+        # eigval order = [z1, z1_bar, z2, z2_bar]
+        logeval = imag.(log.(eigval))
+        z1_idx = argmax(logeval)
+        z1b_idx = argmin(logeval)
+        temp = logeval[setdiff(eachindex(logeval), [z1_idx, z1b_idx])]
+
+        z2_ = argmax(temp)
+        z2_idx = argmin(abs.(logeval .- temp[z2_]))
+        z2b_ = argmin(temp)
+        z2b_idx = argmin(abs.(logeval .- temp[z2b_]))
+        eigval_idxs = [z1_idx; 
+                       z1b_idx;
+                       z2_idx; 
+                       z2b_idx]
+    end
+    return type, eigval_idxs
+end
+
+
 function eigendecomp_energy(stm_JC, vars; ORDER=10)
     c1, c2, c3, c4, dJC = vars
     zero_var = zero(c1)
     eig = eigen(stm_JC([0, 0, 0, 0, 0]))
     lvec = inv(eig.vectors)  
     WAV = param_matrix_mult(lvec, param_matrix_mult(stm_JC, eig.vectors))
-    
-    # eigval order = [s, u, z1, z1_bar]
-    eigval_idxs = [argmin(abs.(eig.values)); 
-                   argmax(abs.(eig.values));
-                   argmax(imag.(log.(eig.values))); 
-                   argmin(imag.(log.(eig.values)))]
+
+    # Correct the order of eigenvalues
+    type, eigval_idxs = spectrum_type(eig.values)
     
     eigval = zeros(4) .* (zero_var + 0.0im)
     eigvec = zeros(4, 4) .* (zero_var + 0.0im)
@@ -187,7 +241,7 @@ function eigendecomp_energy(stm_JC, vars; ORDER=10)
         eigval[j] = a11 + a12' * z_JC
         eigvec[:, j] = eig.vectors[:, idx] + eig.vectors[:, 1:end .!= idx] * z_JC
     end
-    return eigval, eigvec
+    return eigval, eigvec, type
 end
 
 
@@ -215,7 +269,9 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     xTN[5] = x_ref[5] + Vy_map
 
     # Integrating Jet until Poincaré section
-    @time solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
+    t0 = time()
+    solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
+    println("Computed Jet transport in $(time() - t0) sec.")
     G_map_rv = solTN.xevents[end, :]
     T_map = solTN.tevents[end]
 
@@ -226,6 +282,7 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
 
     # Compute periodic orbit family as a function of energy dJC
     # fam_map(x(dJC)) = 0 implicit function
+    t0 = time()
     fam_map = G_map_rv[1:6] - [c1, zero_var, c2, c3, Vy_map, c4] - x_ref  # == 0
     Dfam = zeros(4, 4)
     for row in 1:4
@@ -257,9 +314,11 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     T_map = evaluate(T_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC])
     Vy_map = evaluate(Vy_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC])
     DX_map = dx_fam .+ [dx; zero_var; dz; dvx; Vy_map; dvz]  # from xi, dJC to dx
+    println("Computed neighboring family in $(time() - t0) sec.")
 
     # Diagonalize variables 
     # Energy is a parameter of the STM
+    t0 = time()
     stm_JC = zeros(4, 4) .* zero_var
     for row in 1:4
         for col in 1:4
@@ -273,18 +332,23 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
         end
     end
 
-    # Eigendecomposition (order is [s, u, z, z_bar])
-    eigval_JC, eigvec_JC = eigendecomp_energy(stm_JC, vars; ORDER=ORDER)
+    # Eigendecomposition
+    eigval_JC, eigvec_JC, type = eigendecomp_energy(stm_JC, vars; ORDER=ORDER)
+    println("Eigendecomposition in $(time() - t0) sec.")
 
     # Create Map between nomalized and phase space variables
     # rho = 9.19682074060983352e-03  # Scaling factor
+    t0 = time()
     rho = compute_scaling_factor(orbit_dict, poincare_section, 1e-12; ORDER=ORDER)
+    println("Computed scaling factor in $(time() - t0) sec.")
 
     # c --> dx dz dvx dvz
     C_map = [rho .* eigvec_JC * [c1; c2; c3; c4]; (1+0im)*dJC]
 
     # dx dz dvx dvz --> c
     C_map_inv = inverse_map(C_map)
+
+    t0 = time()
 
     # Transformation into 1st order normal form
     F_k = map_composition(C_map_inv, map_composition(G_map, C_map))
@@ -318,48 +382,99 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     # Time map in normal coord.
     T_k = evaluate(T_map .+ 0.0im, C_map)
 
+    println("Computed normal form in $(time() - t0) sec.")
+
     # compute lambda = F_k[3] / c3 and substitute for action coords.
+    t0 = time()
     F_loe = zero_var .* zeros(5)
     T_loe = t_ref + zero_var
-    lambda_map = zero_var
-    for k in 1:ORDER
-        for j in phase_space.coeff_table[k+1]  # j == multi index
-            # Transform z z_bar = I
-            new_j = copy(j)
-            if j[3] == j[4]
-                new_j[4] = 0
-                monomial = prod(vars.^new_j)
-                coef = getcoeff(F_k[1], j)
-                F_loe[1] = F_loe[1] .+ real(coef) .* monomial
-                coef = getcoeff(F_k[2], j)
-                F_loe[2] = F_loe[2] .+ real(coef) .* monomial
-                coef = getcoeff(T_k, j)
-                T_loe = T_loe .+ coef .* monomial
-            end
 
-            # Compute lambda
-            new_j = copy(j)
-            coef = getcoeff(F_k[3], j)
-            if j[3] > 0
-                new_j[3] -= 1
-            end
-            if new_j[3] == new_j[4]
-                new_j[4] = 0
-                monomial = prod(vars.^new_j)
-                lambda_map = lambda_map .+ coef .* monomial
+    if type === 0
+        F_loe = F_k
+        T_loe = T_k
+    elseif type === 1
+        lambda_map = zero_var
+        for k in 1:ORDER
+            for j in phase_space.coeff_table[k+1]  # j == multi index
+                # Transform z z_bar = I
+                new_j = copy(j)
+                if j[3] == j[4]
+                    new_j[4] = 0
+                    monomial = prod(vars.^new_j)
+                    coef = getcoeff(F_k[1], j)
+                    F_loe[1] = F_loe[1] .+ real(coef) .* monomial
+                    coef = getcoeff(F_k[2], j)
+                    F_loe[2] = F_loe[2] .+ real(coef) .* monomial
+                    coef = getcoeff(T_k, j)
+                    T_loe = T_loe .+ coef .* monomial
+                end
+
+                # Compute lambda
+                new_j = copy(j)
+                coef = getcoeff(F_k[3], j)
+                if j[3] > 0
+                    new_j[3] -= 1
+                end
+                if new_j[3] == new_j[4]
+                    new_j[4] = 0
+                    monomial = prod(vars.^new_j)
+                    lambda_map = lambda_map .+ coef .* monomial
+                end
             end
         end
+
+        # Twist map 
+        w = real(log(lambda_map) ./ 1im)
+
+        F_loe[3] = c3
+        F_loe[4] = c4 + w
+        F_loe[5] = dJC
+    else
+        lambda_map1 = zero_var
+        lambda_map2 = zero_var
+        for k in 1:ORDER
+            for j in phase_space.coeff_table[k+1]  # j == multi index
+                # Compute lambda 2
+                new_j = copy(j)
+                coef1 = getcoeff(F_k[1], j)
+                if j[1] > 0
+                    new_j[1] -= 1
+                end
+                if new_j[1] == new_j[2]
+                    new_j[2] = 0
+                    monomial = prod(vars.^new_j)
+                    lambda_map1 = lambda_map1 .+ coef1 .* monomial
+                end
+
+                # Compute lambda 2
+                new_j = copy(j)
+                coef2 = getcoeff(F_k[3], j)
+                if j[3] > 0
+                    new_j[3] -= 1
+                end
+                if new_j[3] == new_j[4]
+                    new_j[4] = 0
+                    monomial = prod(vars.^new_j)
+                    lambda_map2 = lambda_map2 .+ coef2 .* monomial
+                end
+            end
+        end
+
+        # Twist map 
+        w1 = real(log(lambda_map1) ./ 1im)
+        w2 = real(log(lambda_map2) ./ 1im)
+
+        F_loe[1] = c1
+        F_loe[2] = c2 + w1
+        F_loe[3] = c3
+        F_loe[4] = c4 + w2
+        F_loe[5] = dJC
     end
 
-    # Twist map 
-    w = real(log(lambda_map) ./ 1im)
-
-    F_loe[3] = c3
-    F_loe[4] = c4 + w
-    F_loe[5] = dJC
+    println("Computed LOE in $(time() - t0) sec.")
 
     nf = NormalForm_PO(x_ref, t_ref, c_ref, 
-    phase_space, F_loe, T_loe, F_k, T_map, C_map, C_map_inv, DX_map, eigval_JC, eigvec_JC, rho)
+    phase_space, F_loe, T_loe, F_k, T_map, C_map, C_map_inv, DX_map, eigval_JC, eigvec_JC, rho, type)
     return nf
 end
 
@@ -408,10 +523,7 @@ function compute_scaling_factor(orbit_dict, poincare_section, tol; ORDER=10)
 
     # eigval order = [s, u, z1, z1_bar]
     eig = eigen(stm_JC)
-    eigval_idxs = [argmin(abs.(eig.values)); 
-                   argmax(abs.(eig.values));
-                   argmax(imag.(log.(eig.values))); 
-                   argmin(imag.(log.(eig.values)))]
+    type, eigval_idxs = spectrum_type(eig.values)
     eigval = eig.values[eigval_idxs]
     eigvec = eig.vectors[:, eigval_idxs]
 
@@ -481,16 +593,41 @@ end
 
 
 function prop_loe(NF, loe_p, d_phi)
-    eigval_JC = NF.eigval
-    s, u, I, theta, delta_C, phi = loe_p
-    w_s = real(log(eigval_JC[2](loe_p[1:5])))  # > 0
-    w_c = imag(log(eigval_JC[3](loe_p[1:5])))
-    return [s*exp(-w_s * d_phi / (2*pi));
-            u*exp(w_s * d_phi / (2*pi));
-            I;
-            theta + w_c * d_phi / (2*pi);
-            delta_C;
-            phi + d_phi]
+    if NF.spectrum_type === 0
+        eigval_JC = NF.eigval
+        s1, u1, s2, u2, delta_C, phi = loe_p
+        w_s1 = real(log(eigval_JC[2](loe_p[1:5])))  
+        w_s2 = real(log(eigval_JC[4](loe_p[1:5])))  
+        return [s1*exp(-w_s1 * d_phi / (2*pi));
+                u1*exp(w_s1 * d_phi / (2*pi));
+                s2*exp(-w_s2 * d_phi / (2*pi));
+                u2*exp(w_s2 * d_phi / (2*pi));
+                delta_C;
+                phi + d_phi]
+    elseif NF.spectrum_type === 1
+        eigval_JC = NF.eigval
+        s, u, I, theta, delta_C, phi = loe_p
+        w_s = real(log(eigval_JC[2](loe_p[1:5])))  # > 0
+        w_c = imag(log(eigval_JC[3](loe_p[1:5])))
+        return [s*exp(-w_s * d_phi / (2*pi));
+                u*exp(w_s * d_phi / (2*pi));
+                I;
+                theta + w_c * d_phi / (2*pi);
+                delta_C;
+                phi + d_phi]
+    else
+        eigval_JC = NF.eigval
+        I1, theta1, I2, theta2, delta_C, phi = loe_p
+        w_c1 = imag(log(eigval_JC[1](loe_p[1:5])))
+        w_c2 = imag(log(eigval_JC[3](loe_p[1:5])))
+        return [I1;
+                theta1 + w_c1 * d_phi / (2*pi);
+                I2;
+                theta2 + w_c2 * d_phi / (2*pi);
+                delta_C;
+                phi + d_phi]
+    end
+    
 end
 
 
@@ -525,20 +662,27 @@ end
 
 function loe2x(NF, loe)
     # Propagate back to section in simple dynamics
-    loe_p = prop_loe(NF, loe, -loe[6])
-    s_p, u_p, I_p, theta_p, delta_C, _ = loe_p
-    c_p = [s_p, u_p, sqrt(I_p)*exp(1im*theta_p), sqrt(I_p)*exp(-1im*theta_p), delta_C]
+    l_ = prop_loe(NF, loe, -loe[6])
+
+    c_p = zeros(5)
+    if NF.spectrum_type === 0
+        c_p = copy(l_[1:5])
+    elseif NF.spectrum_type === 1
+        c_p = [l_[1], l_[2], sqrt(l_[3])*exp(1im*l_[4]), sqrt(l_[3])*exp(-1im*l_[4]), l_[5]]
+    else
+        c_p = [sqrt(l_[1])*exp(1im*l_[2]), sqrt(l_[1])*exp(-1im*l_[2]), sqrt(l_[3])*exp(1im*l_[4]), sqrt(l_[3])*exp(-1im*l_[4]), l_[5]]
+    end
 
     # Transform into local coordinates
     var_ = NF.C_map(c_p)  # [dx, dz, dvx, dvz, dJC]
     dx0 = NF.DX_map(var_)
     t_ = loe[6] * real(NF.T_map(var_)) / (2*pi)
     if abs(t_) < 1e-12
-        return real(x_ref .+ dx0)
+        return real(NF.x_ref .+ dx0)
     end
     
     # Propagate back to time t
-    prob = ODEProblem(crtbp_eq!, x_ref .+ dx0, [0.0, t_], MU) # create the ODE problem
+    prob = ODEProblem(crtbp_eq!, NF.x_ref .+ dx0, [0.0, t_], MU) # create the ODE problem
     sol = solve(prob, Vern9(), abstol=1e-14, reltol=1e-14) # integrate with the callback function
     return real(sol.u[end][1:6])
 end

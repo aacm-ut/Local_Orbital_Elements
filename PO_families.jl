@@ -132,7 +132,7 @@ function converge_periodic_orbit(x_last, t_n, family_direction, ds, mu, num_arcs
             dq *= max_update_norm / norm(dq)
         end
         q_vec += dq
-        if iteration > 100
+        if (iteration > 100) | (abs(q_vec[end]) < 1e-6)
             println("Integration Diverged! (+100 iterations)")
             return nothing, nothing
         end
@@ -336,19 +336,27 @@ function primary_emerging_families(ds, mu, num_orbits; dir=1, max_update_norm=1e
         
         # Correct the period
         orbit_list[:, i] = [x_n; t_n]
+        
+        println("corrected $t_n $x_n")
 
         # Grow step size
         dt_ = 0.0
         if i > 1
             # family_growth_dir = update_family_direction(orbit_list[1:6, i], orbit_list[7, i], family_growth_dir, mu)
-            family_growth_dir = orbit_list[1:6, i] - orbit_list[1:6, i-1]
+            # family_growth_dir = orbit_list[1:6, i] -  orbit_list[1:6, i-1]
+            # family_growth_dir /= norm(family_growth_dir)
+            r = norm(orbit_list[1:3, i]-[1-MU, 0.0, 0.0])
+            family_growth_dir = [ds, 0.0, 0.0, 0.0, -0.5*ds*dir*sqrt(mu/r^3), 0.0]
+            dt_ = ds * dir * 3 * pi * sqrt(r/mu)
+            dt_ /= norm(family_growth_dir)
             family_growth_dir /= norm(family_growth_dir)
-            dt_ = orbit_list[7, i] - orbit_list[7, i-1]
+            # dt_ = orbit_list[7, i] - orbit_list[7, i-1]
         end
         next!(progress_bar)
 
         x_n = x_n + d_arc * family_growth_dir
-        t_n = t_n + dt_
+        t_n = t_n + d_arc * dt_
+        println("predicted $t_n $x_n")
     end
     return orbit_list
 end
