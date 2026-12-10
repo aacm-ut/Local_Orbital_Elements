@@ -108,6 +108,32 @@ function z_section(dx, x, p, t)
 end
 
 
+function generic_section(dx, x, p, t)
+    u = p[1]  # versor = [px, py, pz, ux, uy, uz]
+    u[4:6] /= norm(u[4:6])  # enforce unity magnitude
+
+    # Velocity perpendicular to Poincare section
+    v_p = constant_term(constant_term(x[4] * u[4] + x[5] * u[5] + x[6] * u[6]))
+
+    # Equation of Section plane: (x - px) ux + (y - py) uy + (z - pz) uz = 0
+    # Distance to the section
+    d = ((x - px) * ux + (y - py) * uy + (z - pz) * uz) / norm(u[4:6]) 
+    if v_p > zero(typeof(v_p))  # Only stop at section with correct velocity direction
+        return (true, d)
+    else
+        return (false, d)
+    end
+end
+
+function generic_dv_jacobi(x, C, u)
+    # vp_new = sqrt(C + vp^2 - C_new)
+    u[4:6] /= norm(u[4:6])  # enforce unity magnitude
+    v_p = constant_term(constant_term(x[4] * u[4] + x[5] * u[5] + x[6] * u[6]))
+    dvp_new = sign(v_p) * sqrt(jacobi_const(x) + v_p^2 - C) - v_p
+    return dvp_new
+end
+
+
 function map_composition(A, B)
     return [evaluate(a, B) for a in A]
 end
