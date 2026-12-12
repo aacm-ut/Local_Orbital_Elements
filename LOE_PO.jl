@@ -27,6 +27,8 @@ struct NormalForm_PO
     eigvec::Matrix{TaylorN{ComplexF64}}
     rho::Float64
     spectrum_type::Int64  # == number of center-type motion (0, 1 or 2)
+    u_section::Vector{Float64}
+    H::Matrix{Float64}
 end
 
 
@@ -108,8 +110,20 @@ function z_section(dx, x, p, t)
 end
 
 
+function section_H(u)
+    n = u[4:6] / norm(u[4:6])
+    # pick the axis least aligned with n
+    a = argmin(abs.(n)) == 1 ? [1.0,0,0] : argmin(abs.(n)) == 2 ? [0,1.0,0] : [0,0,1.0]
+    e1 = normalize(cross(n, a))
+    e2 = cross(n, e1)
+    Z = zeros(3)
+    return [e1 e2 Z  Z;
+            Z  Z  e1 e2]
+end
+
+
 function generic_section(dx, x, p, t)
-    u = p[1]  # versor = [px, py, pz, ux, uy, uz]
+    u = p  # versor = [px, py, pz, ux, uy, uz]
     u[4:6] /= norm(u[4:6])  # enforce unity magnitude
 
     # Velocity perpendicular to Poincare section
@@ -117,7 +131,7 @@ function generic_section(dx, x, p, t)
 
     # Equation of Section plane: (x - px) ux + (y - py) uy + (z - pz) uz = 0
     # Distance to the section
-    d = ((x - px) * ux + (y - py) * uy + (z - pz) * uz) / norm(u[4:6]) 
+    d = ((x[1] - u[1]) * u[4] + (x[2] - u[2]) * u[5] + (x[3] - u[3]) * u[6]) / norm(u[4:6]) 
     if v_p > zero(typeof(v_p))  # Only stop at section with correct velocity direction
         return (true, d)
     else
@@ -125,10 +139,11 @@ function generic_section(dx, x, p, t)
     end
 end
 
+
 function generic_dv_jacobi(x, C, u)
     # vp_new = sqrt(C + vp^2 - C_new)
     u[4:6] /= norm(u[4:6])  # enforce unity magnitude
-    v_p = constant_term(constant_term(x[4] * u[4] + x[5] * u[5] + x[6] * u[6]))
+    v_p = x[4] * u[4] + x[5] * u[5] + x[6] * u[6]
     dvp_new = sign(v_p) * sqrt(jacobi_const(x) + v_p^2 - C) - v_p
     return dvp_new
 end
@@ -271,75 +286,72 @@ function eigendecomp_energy(stm_JC, vars; ORDER=10)
 end
 
 
-function computeNF_section(orbit_dict, poincare_section; ORDER=10)
+function computeNF_section(orbit_dict, u_section; ORDER=10)
     x_ref = orbit_dict["x"]
     t_ref = orbit_dict["t"]
     c_ref = jacobi_const(x_ref)
+    u_section[4:6] /= norm(u_section[4:6])
 
     # Creating phase space
     phase_space = JetSpace(order=ORDER, variables=[:c1, :c2, :c3, :c4, :dJC])
     c1, c2, c3, c4, dJC = variables(phase_space)
     vars = [c1, c2, c3, c4, dJC]
     num_vars = 5
+    zero_var = zero(c1)
 
-    # Differentiating forward and backward variables for user
-    dx, dz, dvx, dvz = c1, c2, c3, c4  
-    zero_var = zero(dx)
+    # Transformation from section into full space
+    H = section_H(u_section)  # 6 x 4 matrix
 
     # Dual state vector
-    xTN = x_ref .+ [dx, zero_var, dz, dvx, zero_var, dvz]
+    xi_ = [c1, c2, c3, c4]
+    xTN = x_ref .+ H * xi_ 
 
     # Dual energy and variation of dvy
     cTN = c_ref + dJC
-    Vy_map = dvy_jacobi(xTN, cTN)
-    xTN[5] = x_ref[5] + Vy_map
+    dvn = generic_dv_jacobi(xTN, cTN, u_section)
+    xTN[4:6] .+= dvn .* u_section[4:6] 
 
     # Integrating Jet until Poincaré section
     t0 = time()
-    solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
+    p = (u_section)
+    solTN = taylorinteg(crtbp_eq!, generic_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, p; maxsteps=30000)
     println("Computed Jet transport in $(time() - t0) sec.")
     G_map_rv = solTN.xevents[end, :]
     T_map = solTN.tevents[end]
 
     # Transforming G map to 4 dims in complex variables
-    var_idx = [1, 3, 4, 6]
-    G_map = [G_map_rv[i] .- constant_term(G_map_rv[i]) for i in var_idx]
+    G_map = H' * [G_map_rv[i] .- constant_term(G_map_rv[i]) for i in 1:6]
     G_map = [G_map; dJC] .+ 0im  # Complexify G
 
     # Compute periodic orbit family as a function of energy dJC
     # fam_map(x(dJC)) = 0 implicit function
     t0 = time()
-    fam_map = G_map_rv[1:6] - [c1, zero_var, c2, c3, Vy_map, c4] - x_ref  # == 0
+    fam_map = H' * (G_map_rv - x_ref) - xi_   # == 0
     Dfam = zeros(4, 4)
     for row in 1:4
         for col in 1:4
             v = zeros(Int, num_vars)
             v[col] = 1
-            Dfam[row, col] = getcoeff(fam_map[var_idx[row]], v)
+            # Dfam[row, col] = getcoeff(fam_map[var_idx[row]], v)
+            Dfam[row, col] = getcoeff(fam_map[row], v)
         end
     end
-
-    H = [1.0 0.0 0.0 0.0; 
-        0.0 0.0 0.0 0.0; 
-        0.0 1.0 0.0 0.0; 
-        0.0 0.0 1.0 0.0; 
-        0.0 0.0 0.0 0.0; 
-        0.0 0.0 0.0 1.0;]
-
-    x_fam_k = -H * inv(Dfam) * [getcoeff(fam_map[k], [0, 0, 0, 0, 1])*dJC for k in var_idx]
-    dx_fam = x_fam_k  # order 1
+    
+    xi_fam_k = -inv(Dfam) * [getcoeff(fam_map[k], [0, 0, 0, 0, 1])*dJC for k in 1:4]
+    xi_fam = xi_fam_k  # order 1
 
     for k in 2:ORDER
-        fam_map_k_1 = map_composition(fam_map, [H' * dx_fam; dJC])
-        x_fam_k = -H * inv(Dfam) * [getcoeff(fam_map_k_1[i], [0, 0, 0, 0, k])*dJC^k for i in var_idx]
-        dx_fam = dx_fam .+ x_fam_k
+        fam_map_k_1 = map_composition(fam_map, [xi_fam; dJC])
+        xi_fam_k = -inv(Dfam) * [getcoeff(fam_map_k_1[i], [0, 0, 0, 0, k])*dJC^k for i in 1:4]
+        xi_fam = xi_fam .+ xi_fam_k
     end
 
-    # G_map   = G_map(s, dJC)   = \phi(x_ref + s + vy(s, dJC), T(s, dJC)) - x_ref
-    G_map = map_composition(G_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC]) - [H' * dx_fam; zero_var]
-    T_map = evaluate(T_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC])
-    Vy_map = evaluate(Vy_map, [H' * dx_fam .+ [dx, dz, dvx, dvz]; dJC])
-    DX_map = dx_fam .+ [dx; zero_var; dz; dvx; Vy_map; dvz]  # from xi, dJC to dx
+    # G_map   = G_map(s, dJC)   = \phi(x_ref + s + dv(s, dJC), T(s, dJC)) - x_ref
+    G_map = map_composition(G_map, [xi_fam .+ [c1, c2, c3, c4]; dJC]) - [xi_fam; zero_var]
+    T_map = evaluate(T_map, [xi_fam .+ [c1, c2, c3, c4]; dJC])
+    dvn = evaluate(dvn, [xi_fam .+ [c1, c2, c3, c4]; dJC])
+    DX_map = H * (xi_fam .+ xi_) # from [xi, dJC] to dx
+    DX_map[4:6] += dvn .* u_section[4:6]
     println("Computed neighboring family in $(time() - t0) sec.")
 
     # Diagonalize variables 
@@ -363,10 +375,10 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     println("Eigendecomposition in $(time() - t0) sec.")
 
     # Create Map between nomalized and phase space variables
-    # rho = 9.19682074060983352e-03  # Scaling factor
-    t0 = time()
-    rho = compute_scaling_factor(orbit_dict, poincare_section, 1e-12; ORDER=ORDER)
-    println("Computed scaling factor in $(time() - t0) sec.")
+    rho = 9.19682074060983352e-03  # Scaling factor
+    # t0 = time()
+    # rho = compute_scaling_factor(orbit_dict, poincare_section, 1e-12; ORDER=ORDER)
+    # println("Computed scaling factor in $(time() - t0) sec.")
 
     # c --> dx dz dvx dvz
     C_map = [rho .* eigvec_JC * [c1; c2; c3; c4]; (1+0im)*dJC]
@@ -500,7 +512,8 @@ function computeNF_section(orbit_dict, poincare_section; ORDER=10)
     println("Computed LOE in $(time() - t0) sec.")
 
     nf = NormalForm_PO(x_ref, t_ref, c_ref, 
-    phase_space, F_loe, T_loe, F_k, T_map, C_map, C_map_inv, DX_map, eigval_JC, eigvec_JC, rho, type)
+    phase_space, F_loe, T_loe, F_k, T_map, C_map, C_map_inv, DX_map, eigval_JC, eigvec_JC, 
+    rho, type, u_section, H)
     return nf
 end
 
