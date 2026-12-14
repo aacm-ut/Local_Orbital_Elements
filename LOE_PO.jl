@@ -5,12 +5,15 @@ using LinearAlgebra
 using ProgressMeter
 using GLMakie
 
+
+# Constants
 MU = 0.01215058560962404
 EM_KM = 384400
 EM_SECONDS = 27.321661 * 24 * 3600 / (2 * pi)
 EM_DAYS = 27.321661 / (2 * pi)
 
 
+# Normal Form object
 struct NormalForm_PO
     x_ref::Vector{Float64}
     t_ref::Float64
@@ -33,6 +36,9 @@ end
 
 
 function jacobi_const(x)
+    """
+    Compute Jacobi constant.
+    """
     r1 = ((x[1]+MU)^2 + x[2]^2 + x[3]^2) ^ (1/2)
     r2 = ((x[1]-(1-MU))^2 + x[2]^2 + x[3]^2) ^ (1/2)
     return x[1]^2 + x[2]^2 + 2*(1-MU)/r1 + 2*MU/r2 - (x[4]^2 + x[5]^2 + x[6]^2)
@@ -41,6 +47,7 @@ end
 
 const M1  = 1 - MU
 const M2  = MU
+# CR3BP EOM
 @taylorize function crtbp_eq!(dx, x, p, t)
     xmu = MU + x[1]            # x + mu
     xm1 = M1 - x[1]      # (1 - mu) - x
@@ -65,7 +72,12 @@ const M2  = MU
     return dx
 end
 
+
 function computeSTM(t0, tf, x0, mu; tol=1e-12)
+    """
+    Compute STM of CR3BP trajectory.
+    Returns the STM and the final state of the trajectory.
+    """
     x0_aug = vcat(x0, reshape(I(6), 36, 1))
     prob_stm = ODEProblem(CR3BPstm!, x0_aug, [t0, tf], mu) # create the ODE problem
     sol_stm = solve(prob_stm, Vern9(), abstol=tol, reltol=tol) # integrate with the callback function
@@ -76,41 +88,13 @@ function computeSTM(t0, tf, x0, mu; tol=1e-12)
 end
 
 
-function dvy_jacobi(x, C)
-    # vy_new = sqrt(C + vy^2 - C_new)
-    dvy_new = sign(x[5]) * sqrt(jacobi_const(x) + x[5]^2 - C) - x[5]
-    return dvy_new
-end
-
-
-function dvz_jacobi(x, C)
-    # vz_new = sqrt(C + vz^2 - C_new)
-    dvz_new = sign(x[6]) * sqrt(jacobi_const(x) + x[6]^2 - C) - x[6]
-    return dvz_new
-end
-
-
-function y_section(dx, x, p, t)
-    vy_ = constant_term(constant_term(x[5]))
-    if vy_ > zero(typeof(vy_))
-        return (false, x[2])
-    else # Only stop at vy < 0
-        return (true, x[2])
-    end
-end
-
-
-function z_section(dx, x, p, t)
-    vz_ = constant_term(constant_term(x[6]))
-    if vz_ > zero(typeof(vz_))
-        return (false, x[3])
-    else # Only stop at vz < 0
-        return (true, x[3])
-    end
-end
-
-
 function section_H(u)
+    """
+    Automatically define transformation between in-section coordinates and phase space.
+    u : [p, n] a vector defining Poincaré section, with p a point of the section,
+        and n a versor perpendicular to it.
+    Returns the matrix H, such that dx = H * xi 
+    """
     n = u[4:6] / norm(u[4:6])
     # pick the axis least aligned with n
     a = argmin(abs.(n)) == 1 ? [1.0,0,0] : argmin(abs.(n)) == 2 ? [0,1.0,0] : [0,0,1.0]
@@ -122,8 +106,12 @@ function section_H(u)
 end
 
 
-function generic_section(dx, x, p, t)
-    u = p  # versor = [px, py, pz, ux, uy, uz]
+function generic_section(dx, x, u, t)
+    """
+    Event function for a generic Poincaré section, defined by the vector u.
+    u : [p, n] a vector defining Poincaré section, with p a point of the section,
+        and n a versor perpendicular to it.
+    """
     u[4:6] /= norm(u[4:6])  # enforce unity magnitude
 
     # Velocity perpendicular to Poincare section
@@ -141,6 +129,14 @@ end
 
 
 function generic_dv_jacobi(x, C, u)
+    """
+    Function to correct the velocity perpendicular to the section considering the energy level.
+    x : state vector in Poincaré section
+    C : target Jacobi constant
+    u : [p, n] a vector defining Poincaré section, with p a point of the section,
+        and n a versor perpendicular to it.
+    Returns the variation in perpendicular velocity to reach the terget Jacobi constant.
+    """
     # vp_new = sqrt(C + vp^2 - C_new)
     u[4:6] /= norm(u[4:6])  # enforce unity magnitude
     v_p = x[4] * u[4] + x[5] * u[5] + x[6] * u[6]
@@ -150,11 +146,21 @@ end
 
 
 function map_composition(A, B)
+    """
+    Wrapper for composing multi-dimension TaylorN variables.
+    """
     return [evaluate(a, B) for a in A]
 end
 
 
 function denom_resonance_jc(i, j, eigval)
+    """
+    Compute denominator of the Normal Form transformation.
+    i : index of the map 
+    j : multi-index of the polinomial term
+    eigval : Vector of eigenvalues of the reference orbit
+    Returns the denominator
+    """
     log_li = log(eigval[i])
     log_lj = dot(j[1:4], log.(eigval))
     if abs(log_li - log_lj) < 1e-10
@@ -166,6 +172,9 @@ end
 
 
 function param_matrix_mult(A, B)
+    """
+    Wrapper for matrix multiplication with TaylorN variables.
+    """
     row_a, col_a = size(A)
     row_b, col_b = size(B)
     if abs(col_a - row_b) > 0
@@ -185,7 +194,10 @@ end
 
 function spectrum_type(eigval)
     """
-    Identifies the spectrum type of a monodromy matrix (0: s x s; 1: s x c; 2: c x c)
+    Identifies the spectrum type of a periodic orbit.
+    eigval : Vector of eigenvalues of the orbit.
+    Returns the spectrum type == {0: s x s; 1: s x c; 2: c x c}, 
+    and the order of eigenvalues to be used in the NF computation.
     """
     type = 0  # saddle x saddle
     if abs(imag(eigval[1])) > 1e-6
@@ -240,6 +252,14 @@ end
 
 
 function eigendecomp_energy(stm_JC, vars; ORDER=10)
+    """
+    Computes the eigenvalues and eigenvectors of the monodromy matrix as a function of the Jacobi constant.
+    stm_JC : The monodromy matrix as a function of the Jacobi constant variation.
+    vars : symbols of the Jet used
+    ORDER : order of the Jets
+    Returns the eigenvalues, and eigenvectors as truncated polynomials of the Jacobi constant variation,
+    and the spectrum type of the orbit.
+    """
     c1, c2, c3, c4, dJC = vars
     zero_var = zero(c1)
     eig = eigen(stm_JC([0, 0, 0, 0, 0]))
@@ -286,11 +306,65 @@ function eigendecomp_energy(stm_JC, vars; ORDER=10)
 end
 
 
-function computeNF_section(orbit_dict, u_section; ORDER=10)
-    x_ref = orbit_dict["x"]
-    t_ref = orbit_dict["t"]
-    c_ref = jacobi_const(x_ref)
+function refine_orbit(orbit, u_section)
+    """
+    Refine orbit initial state in a generic, isoenergetic, Poincaré section with Jet Transport. 
+    orbit : [x, T] 7-dimensional vector containing state and period or the orbit
+    u_section : [p, n] a vector defining Poincaré section, with p a point of the section,
+                and n a versor perpendicular to it.
+    Returns a refined state and period of the orbit in the section
+    """
+    # Integrating until section
+    p = (u_section)
+    sol = taylorinteg(crtbp_eq!, generic_section, orbit[1:6], 0.0, 1.2*orbit[7], 25, 1e-13, p; maxsteps=30000)
+    x_n = sol.xevents[end, :]
+
+    # Creating phase space
+    phase_space = JetSpace(order=3, variables=[:c1, :c2, :c3, :c4])
+    c1, c2, c3, c4 = variables(phase_space)
+    vars = [c1, c2, c3, c4]
+    num_vars = 4
+    zero_var = zero(c1)
+
+    # Transformation from section into full space
+    H = section_H(u_section)  # 6 x 4 matrix
+
+    # Dual state vector
+    xi_ = [c1, c2, c3, c4]
+    xTN = x_n .+ H * xi_ 
+
+    # Dual energy and variation of dvy
+    dvn = generic_dv_jacobi(xTN, jacobi_const(orbit[1:6]), u_section)
+    xTN[4:6] .+= dvn .* u_section[4:6] 
+
+    # Integrating Jet until Poincaré section
+    p = (u_section)
+    solTN = taylorinteg(crtbp_eq!, generic_section, xTN, 0.0, 1.2*orbit[7], 25, 1e-13, p; maxsteps=30000)
+    G_map_rv = solTN.xevents[end, :]
+    T_map = solTN.tevents[end]
+    
+    f_ = H' * (G_map_rv - x_n) - xi_   # f_(xi) == 0 
+    res_f = [constant_term(f_[i]) for i in 1:4]  # f_(xi) = res_f + f(xi)
+    finv = inverse_map(f_ - res_f)  # f(xi) = -res_f ==> finv(-res_f) = \xi
+    return xTN(finv(-res_f)), T_map(finv(-res_f))
+end
+
+
+function computeNF_section(orbit, u_section; ORDER=10)
+    """
+    Compute Normal Form os a periodic orbit in a Poincaré Section.
+    orbit : [x, T] 7-dimensional vector containing state and period or the orbit
+    u_section : u_section : [p, n] a vector defining Poincaré section, with p a point of the section,
+                and n a versor perpendicular to it.
+    ORDER : order of the truncated polynomials
+    Returns a NormalForm_PO object
+    """
     u_section[4:6] /= norm(u_section[4:6])
+
+    t0 = time()
+    x_ref, t_ref = refine_orbit(orbit, u_section)
+    println("Refined orbit in $(time() - t0) sec.")
+    c_ref = jacobi_const(x_ref)
 
     # Creating phase space
     phase_space = JetSpace(order=ORDER, variables=[:c1, :c2, :c3, :c4, :dJC])
@@ -375,10 +449,10 @@ function computeNF_section(orbit_dict, u_section; ORDER=10)
     println("Eigendecomposition in $(time() - t0) sec.")
 
     # Create Map between nomalized and phase space variables
-    rho = 9.19682074060983352e-03  # Scaling factor
-    # t0 = time()
-    # rho = compute_scaling_factor(orbit_dict, poincare_section, 1e-12; ORDER=ORDER)
-    # println("Computed scaling factor in $(time() - t0) sec.")
+    # rho = 9.19682074060983352e-03  # Scaling factor
+    t0 = time()
+    rho = scaling_factor(eigval_JC, eigvec_JC, G_map, T_map, phase_space, vars, 1e-12; ORDER=ORDER)
+    println("Computed scaling factor in $(time() - t0) sec.")
 
     # c --> dx dz dvx dvz
     C_map = [rho .* eigvec_JC * [c1; c2; c3; c4]; (1+0im)*dJC]
@@ -428,7 +502,7 @@ function computeNF_section(orbit_dict, u_section; ORDER=10)
     T_loe = t_ref + zero_var
 
     if type === 0
-        F_loe = F_k
+        F_loe = real(F_k)
         T_loe = T_k
     elseif type === 1
         lambda_map = zero_var
@@ -467,6 +541,7 @@ function computeNF_section(orbit_dict, u_section; ORDER=10)
         F_loe[3] = c3
         F_loe[4] = c4 + w
         F_loe[5] = dJC
+        F_loe = real(F_loe)
     else
         lambda_map1 = zero_var
         lambda_map2 = zero_var
@@ -507,6 +582,7 @@ function computeNF_section(orbit_dict, u_section; ORDER=10)
         F_loe[3] = c3
         F_loe[4] = c4 + w2
         F_loe[5] = dJC
+        F_loe = real(F_loe)
     end
 
     println("Computed LOE in $(time() - t0) sec.")
@@ -518,56 +594,12 @@ function computeNF_section(orbit_dict, u_section; ORDER=10)
 end
 
 
-function compute_scaling_factor(orbit_dict, poincare_section, tol; ORDER=10)
-    x_ref = orbit_dict["x"]
-    t_ref = orbit_dict["t"]
-    c_ref = jacobi_const(x_ref)
-
-    # Creating phase space
-    phase_space = JetSpace(order=ORDER, variables=[:c1, :c2, :c3, :c4])
-    c1, c2, c3, c4 = variables(phase_space)
-    vars = [c1, c2, c3, c4]
-    num_vars = 4
-
-    # Differentiating forward and backward variables for user
-    dx, dz, dvx, dvz = c1, c2, c3, c4  
-    zero_var = zero(dx)
-
-    # Dual state vector
-    xTN = x_ref .+ [dx, zero_var, dz, dvx, zero_var, dvz]
-
-    # Dual energy and variation of dvy
-    Vy_map = dvy_jacobi(xTN, c_ref)
-    xTN[5] = x_ref[5] + Vy_map
-
-    # Integrating Jet until Poincaré section
-    solTN = taylorinteg(crtbp_eq!, poincare_section, xTN, 0.0, 1.2*t_ref, 25, 1e-13, maxsteps=30000)
-    G_map_rv = solTN.xevents[end, :]
-    T_map = solTN.tevents[end]
-
-    # Transforming G map to 4 dims in complex variables
-    var_idx = [1, 3, 4, 6]
-    G_map = [G_map_rv[i] .- constant_term(G_map_rv[i]) for i in var_idx] .+ 0im  # Complexify G
-
-    # Diagonalize variables 
-    # Energy is a parameter of the STM
-    stm_JC = zeros(4, 4)
-    for row in 1:4
-        for col in 1:4
-            v = zeros(Int, num_vars)
-            v[col] = 1
-            stm_JC[row, col] = stm_JC[row, col] + getcoeff(G_map[row], v) # order 0
-        end
-    end
-
-    # eigval order = [s, u, z1, z1_bar]
-    eig = eigen(stm_JC)
-    type, eigval_idxs = spectrum_type(eig.values)
-    eigval = eig.values[eigval_idxs]
-    eigvec = eig.vectors[:, eigval_idxs]
-
+function scaling_factor(eigval, eigvec, G_map, T_map, phase_space, vars, tol; ORDER=10)
+    """
+    Compute scaling factor for computeNF_section() function.
+    """
     # c --> dx dz dvx dvz
-    C_map = eigvec * [c1; c2; c3; c4]
+    C_map = [eigvec * vars[1:4]; (1+0im)*vars[5]]
 
     # dx dz dvx dvz --> c
     C_map_inv = inverse_map(C_map)
@@ -575,16 +607,24 @@ function compute_scaling_factor(orbit_dict, poincare_section, tol; ORDER=10)
     # Transformation into 1st order normal form
     F_k = map_composition(C_map_inv, map_composition(G_map, C_map))
 
+    # Ignore energy dependence 
+    F_k = map_composition(F_k, vcat(vars[1:4], zero(vars[5])))
+    C_map = map_composition(C_map, vcat(vars[1:4], zero(vars[5])))
+    C_map_inv = map_composition(C_map_inv, vcat(vars[1:4], zero(vars[5])))
+    C_map[5] = (1+0im)*vars[5]
+    C_map_inv[5] = (1+0im)*vars[5]
+
     # Iterative C.o.V
     for k in 2:ORDER
         c_k = copy(vars)
         for j in phase_space.coeff_table[k+1]  # j == multi index
-            bj = zeros(ComplexF64, num_vars)
+            if j[5] > 0
+                continue
+            end
+            bj = zeros(ComplexF64, 5)
             for i in 1:4
                 Rij = getcoeff(F_k[i], j)
-                # denom = lambda_i - lambda^j
-                # denom = denom_resonance(i, j, eigval, log_eigval)
-                denom = denom_resonance_jc(i, j, eigval)
+                denom = denom_resonance_jc(i, j, eigval([0, 0, 0, 0, 0]))
                 if abs(denom) > 1e-10
                     bj[i] = Rij/denom
                 end
@@ -617,8 +657,9 @@ function compute_scaling_factor(orbit_dict, poincare_section, tol; ORDER=10)
                 max_coef_g[i] = copy(nrm)
             end
         end
-        sum_coef_t += abs(getcoeff(T_k, j))
-
+        if j[5] == 0
+            sum_coef_t += abs(getcoeff(T_k, j))
+        end
         nrm = abs(getcoeff(T_k, j))
         if nrm > max_coef_t
             max_coef_t = copy(nrm)
@@ -631,7 +672,14 @@ function compute_scaling_factor(orbit_dict, poincare_section, tol; ORDER=10)
 end
 
 
-function prop_loe(NF, loe_p, d_phi)
+function prop_loe(NF::NormalForm_PO, loe_p::Vector{Float64}, d_phi::Float64)
+    """
+    Propagate in simple Local Orbital Elements (LOE) coordinates.
+    NF : NormalForm_PO object
+    loe_p : Current LOE
+    d_phi : Phase angle variable variation
+    Returns the final LOE
+    """
     if NF.spectrum_type === 0
         eigval_JC = NF.eigval
         s1, u1, s2, u2, delta_C, phi = loe_p
@@ -666,40 +714,59 @@ function prop_loe(NF, loe_p, d_phi)
                 delta_C;
                 phi + d_phi]
     end
-    
 end
 
 
-function x2loe(NF, x)
-    # Event handling
-    function y_zero_local(x,t,integrator)
-        return -x[2] * sign(t)
-    end 
-    affect!(integrator) = terminate!(integrator)
-    y_zero_cb_local = ContinuousCallback(y_zero_local, affect!, nothing)
+function x2loe(NF::NormalForm_PO, x::Vector{Float64})
+    """
+    Wrapper transformation from state vector into LOE
+    NF : NormalForm_PO object
+    x : Current state vector
+    Returns corresponding LOE
+    """
     # Propagate to section
     int_time = 2*t_ref
     if x[2] < 0 
         int_time *= -1
     end
-    prob = ODEProblem(crtbp_eq!, x, [0.0, int_time], MU) # create the ODE problem
-    sol = solve(prob, Vern9(), abstol=1e-14, reltol=1e-14, callback=y_zero_cb_local) # integrate with the callback function
+    p = (NF.u_section)
+    sol = taylorinteg(crtbp_eq!, generic_section, x, 0.0, int_time, 25, 1e-13, p; maxsteps=30000)
+    x_s = sol.xevents[end, :]
+    t_s = sol.tevents[end]
+    
     # Compute diff to reference in Local coordinates
-    d_JC = jacobi_const(x) - c_ref
-    xi = sol.u[end] - x_ref - NF.DX_map([0.0, 0.0, 0.0, 0.0, d_JC])
-    var_ = vcat(xi[[1,3,4,6]], [d_JC])
-    dphi = -2*pi * sol.t[end] / NF.T_map(var_)
-    # println("\nx2loe: x = $x var_p = $var_ sol.t = $(sol.t[end]) T = $(T_map(var_)) dphi = $dphi\n")
+    d_JC = jacobi_const(x) - NF.c_ref
+
+    xi_ = [NF.H' * (x_s - NF.x_ref - NF.DX_map([0.0, 0.0, 0.0, 0.0, d_JC])); d_JC]
+
+    # var_ = vcat(xi[[1,3,4,6]], [d_JC])
+    dphi = -2*pi * t_s / real(NF.T_map(xi_))
+    
     # Transform into LOE at section
-    c_p = NF.C_map_inv(var_)
-    loe_p = real([c_p[1], c_p[2], c_p[3] * c_p[4], atan(imag(c_p[3]), real(c_p[3])), c_p[5], 0.0])
+    c_p = NF.C_map_inv(xi_)
+    
+    loe_p = zeros(5)
+    if NF.spectrum_type === 0
+        loe_p = real(vcat(c_p, 0.0))
+    elseif NF.spectrum_type === 1
+        loe_p = real([c_p[1], c_p[2], c_p[3] * c_p[4], atan(imag(c_p[3]), real(c_p[3])), c_p[5], 0.0])
+    else
+        loe_p = real([c_p[1] * c_p[2], atan(imag(c_p[1]), real(c_p[1])), c_p[3] * c_p[4], atan(imag(c_p[3]), real(c_p[3])), c_p[5], 0.0])
+    end
+
     # Propagate LOE from Section back to time t
     loe_t = prop_loe(NF, loe_p, dphi)
     return loe_t
 end
 
 
-function loe2x(NF, loe)
+function loe2x(NF::NormalForm_PO, loe::Vector{Float64})
+    """
+    Wrapper transformation from LOE into phase space
+    NF : NormalForm_PO object
+    loe : Current LOE
+    Returns corresponding state vector 
+    """
     # Propagate back to section in simple dynamics
     l_ = prop_loe(NF, loe, -loe[6])
 
@@ -713,9 +780,9 @@ function loe2x(NF, loe)
     end
 
     # Transform into local coordinates
-    var_ = NF.C_map(c_p)  # [dx, dz, dvx, dvz, dJC]
-    dx0 = NF.DX_map(var_)
-    t_ = loe[6] * real(NF.T_map(var_)) / (2*pi)
+    xi_ = NF.C_map(c_p)  # [dx, dz, dvx, dvz, dJC]
+    dx0 = NF.DX_map(xi_)
+    t_ = loe[6] * real(NF.T_map(xi_)) / (2*pi)
     if abs(t_) < 1e-12
         return real(NF.x_ref .+ dx0)
     end
@@ -725,3 +792,278 @@ function loe2x(NF, loe)
     sol = solve(prob, Vern9(), abstol=1e-14, reltol=1e-14) # integrate with the callback function
     return real(sol.u[end][1:6])
 end
+
+
+function plot_invariant_curves(NF::NormalForm_PO)
+    """
+    Auxiliar function to plot invariant curves associated with the normal form dynamics.
+    """
+    fig = Figure(size = (900, 800))
+    if NF.spectrum_type == 0  # Saddle-Saddle
+        ax1 = Axis(fig[1, 1], title="Normal Form Coordinates", xlabel=L"s_1", ylabel=L"u_1")
+        idx = argmin(abs.(NF.u_section[4:6]))
+        coord = idx == 1 ? L"x" : idx == 2 ? L"y" : L"z"
+        coord_dot = idx == 1 ? L"v_x" : idx == 2 ? L"v_y" : L"v_z"
+        ax2 = Axis(fig[1, 2], title="Original Coordinates", xlabel=coord, ylabel=coord_dot)
+        ax3 = Axis(fig[2, 1], xlabel=L"s_2", ylabel=L"u_2")
+        ax4 = Axis(fig[2, 2], xlabel=coord, ylabel=coord_dot)
+
+        us_list = -100.0:5.0:100.0
+        inv_scurv = zeros(length(us_list), 6)
+        inv_ucurv = zeros(length(us_list), 6)
+        inv_curv_err = zeros(length(us_list))
+        inv_scurv2 = zeros(length(us_list), 6)
+        inv_ucurv2 = zeros(length(us_list), 6)
+        inv_curv_err2 = zeros(length(us_list))
+        for (k, us) in enumerate(us_list)
+            inv_scurv[k, :] = loe2x(NF, [us, 0, 0, 0, 0, 0])
+            inv_ucurv[k, :] = loe2x(NF, [0, us, 0, 0, 0, 0])
+            xf_loe = loe2x(NF, vcat(real(NF.F_loe([us, 0, 0, 0, 0])), [0.0]))
+            p = (NF.u_section)
+            sol = taylorinteg(crtbp_eq!, generic_section, inv_scurv[k, :], 0.0, 1.5*NF.t_ref, 25, 1e-13, p; maxsteps=30000)
+            xf = sol.xevents[end, :]
+            inv_curv_err[k] = norm(xf - xf_loe)
+
+            inv_scurv2[k, :] = loe2x(NF, [0, 0, us, 0, 0, 0])
+            inv_ucurv2[k, :] = loe2x(NF, [0, 0, 0, us, 0, 0])
+            xf_loe = loe2x(NF, vcat(real(NF.F_loe([0, 0, us, 0, 0])), [0.0]))
+            p = (NF.u_section)
+            sol = taylorinteg(crtbp_eq!, generic_section, inv_scurv2[k, :], 0.0, 1.5*NF.t_ref, 25, 1e-13, p; maxsteps=30000)
+            xf = sol.xevents[end, :]
+            inv_curv_err2[k] = norm(xf - xf_loe)
+        end
+        val1 = findall(inv_curv_err .< 1e-3)
+        lines!(ax1, [minimum(us_list[val1]), maximum(us_list[val1])], [0.0, 0.0], color="blue")
+        lines!(ax1, [0.0, 0.0], [minimum(us_list[val1]), maximum(us_list[val1])], color="red")
+        lines!(ax2, inv_scurv[val1, idx], inv_scurv[val1, idx+3], color="blue")
+        lines!(ax2, inv_ucurv[val1, idx], inv_ucurv[val1, idx+3], color="red")
+        val2 = findall(inv_curv_err2 .< 1e-3)
+        lines!(ax3, [minimum(us_list[val2]), maximum(us_list[val2])], [0.0, 0.0], color="cyan")
+        lines!(ax3, [0.0, 0.0], [minimum(us_list[val2]), maximum(us_list[val1])], color="orange")
+        lines!(ax4, inv_scurv2[val2, idx], inv_scurv2[val2, idx+3], color="cyan")
+        lines!(ax4, inv_ucurv2[val2, idx], inv_ucurv2[val2, idx+3], color="orange")
+
+    elseif NF.spectrum_type == 1  # Saddle-Center
+        ax1 = Axis(fig[1, 1], aspect = DataAspect(), title="Normal Form Coordinates", xlabel=L"\sqrt{I} \cos(\theta)", ylabel=L"\sqrt{I} \sin(\theta)")
+        idx = argmin(abs.(NF.u_section[4:6])) 
+        coord = idx == 1 ? L"x" : idx == 2 ? L"y" : L"z"
+        coord_dot = idx == 1 ? L"v_x" : idx == 2 ? L"v_y" : L"v_z"
+        ax2 = Axis(fig[1, 2], title="Original Coordinates", xlabel=coord, ylabel=coord_dot)
+        ax3 = Axis(fig[2, 1], xlabel=L"s", ylabel=L"u")
+        ax4 = Axis(fig[2, 2], xlabel=coord, ylabel=coord_dot)
+
+        sqrtI_list = 5.0:5.0:60
+        theta_list = 0.0:pi/50:2*pi+pi/50
+        for sqrt_i in sqrtI_list
+            inv_curv = zeros(length(theta_list), 6)
+            inv_curv_err = zeros(length(theta_list))
+            for (k, t) in enumerate(theta_list)
+                inv_curv[k, :] = loe2x(NF, [0, 0, sqrt_i^2, t, 0, 0])
+                xf_loe = loe2x(NF, vcat(real(NF.F_loe([0, 0, sqrt_i^2, t, 0])), [0.0]))
+                p = (NF.u_section)
+                sol = taylorinteg(crtbp_eq!, generic_section, inv_curv[k, :], 0.0, 1.5*NF.t_ref, 25, 1e-13, p; maxsteps=30000)
+                xf = sol.xevents[end, :]
+                inv_curv_err[k] = norm(xf - xf_loe) 
+            end
+            if (maximum(inv_curv_err) > 1e-3)
+                break
+            end
+            lines!(ax1, sqrt_i.*cos.(theta_list), sqrt_i.*sin.(theta_list), color="black")
+            lines!(ax2, inv_curv[:, idx], inv_curv[:, idx+3], color="black")
+        end
+
+        us_list = -100.0:5.0:100.0
+        inv_scurv = zeros(length(us_list), 6)
+        inv_ucurv = zeros(length(us_list), 6)
+        inv_curv_err = zeros(length(us_list))
+        for (k, us) in enumerate(us_list)
+            inv_scurv[k, :] = loe2x(NF, [us, 0, 0, 0, 0, 0])
+            inv_ucurv[k, :] = loe2x(NF, [0, us, 0, 0, 0, 0])
+            xf_loe = loe2x(NF, vcat(real(NF.F_loe([us, 0, 0, 0, 0])), [0.0]))
+            p = (NF.u_section)
+            sol = taylorinteg(crtbp_eq!, generic_section, inv_scurv[k, :], 0.0, 1.5*NF.t_ref, 25, 1e-13, p; maxsteps=30000)
+            xf = sol.xevents[end, :]
+            inv_curv_err[k] = norm(xf - xf_loe)
+        end
+        val1 = findall(inv_curv_err .< 1e-3)
+        lines!(ax3, [minimum(us_list[val1]), maximum(us_list[val1])], [0.0, 0.0], color="blue")
+        lines!(ax3, [0.0, 0.0], [minimum(us_list[val1]), maximum(us_list[val1])], color="red")
+        lines!(ax4, inv_scurv[val1, idx], inv_scurv[val1, idx+3], color="blue")
+        lines!(ax4, inv_ucurv[val1, idx], inv_ucurv[val1, idx+3], color="red")
+
+    else  # Center-Center
+        ax1 = Axis(fig[1, 1], aspect = DataAspect(), title="Normal Form Coordinates", xlabel=L"\sqrt{I_1} \cos(\theta_1)", ylabel=L"\sqrt{I_1} \sin(\theta_1)")
+        idx = argmin(abs.(NF.u_section[4:6])) 
+        coord = idx == 1 ? L"x" : idx == 2 ? L"y" : L"z"
+        coord_dot = idx == 1 ? L"v_x" : idx == 2 ? L"v_y" : L"v_z"
+        ax2 = Axis(fig[1, 2], title="Original Coordinates", xlabel=coord, ylabel=coord_dot)
+        ax3 = Axis(fig[2, 1], aspect = DataAspect(), xlabel=L"\sqrt{I_2} \cos(\theta_2)", ylabel=L"\sqrt{I_2} \sin(\theta_2)")
+        ax4 = Axis(fig[2, 2], xlabel=coord, ylabel=coord_dot)
+
+        sqrtI_list = 5.0:5.0:60
+        theta_list = 0:pi/50:2*pi+pi/50
+        for sqrt_i in sqrtI_list
+            inv_curv = zeros(length(theta_list), 6)
+            inv_curv2 = zeros(length(theta_list), 6)
+            inv_curv_err = zeros(length(theta_list))
+            inv_curv_err2 = zeros(length(theta_list))
+            for (k, t) in enumerate(theta_list)
+                inv_curv[k, :] = loe2x(NF, [sqrt_i^2, t, 0, 0, 0, 0])
+                xf_loe = loe2x(NF, vcat(real(NF.F_loe([sqrt_i^2, t, 0, 0, 0])), [0.0]))
+                p = (NF.u_section)
+                sol = taylorinteg(crtbp_eq!, generic_section, inv_curv[k, :], 0.0, 1.5*NF.t_ref, 25, 1e-13, p; maxsteps=30000)
+                xf = sol.xevents[end, :]
+                inv_curv_err[k] = norm(xf - xf_loe) 
+                
+                inv_curv2[k, :] = loe2x(NF, [0, 0, sqrt_i^2, t, 0, 0])
+                xf_loe = loe2x(NF, vcat(real(NF.F_loe([0, 0, sqrt_i^2, t, 0])), [0.0]))
+                p = (NF.u_section)
+                sol = taylorinteg(crtbp_eq!, generic_section, inv_curv2[k, :], 0.0, 1.5*NF.t_ref, 25, 1e-13, p; maxsteps=30000)
+                xf = sol.xevents[end, :]
+                inv_curv_err2[k] = norm(xf - xf_loe)
+            end
+            if (maximum(inv_curv_err2) > 1e-2) | (maximum(inv_curv_err) > 1e-3)
+                break
+            end
+            lines!(ax1, sqrt_i.*cos.(theta_list), sqrt_i.*sin.(theta_list), color="black")
+            lines!(ax2, inv_curv[:, idx], inv_curv[:, idx+3], color="black")
+            lines!(ax3, sqrt_i.*cos.(theta_list), sqrt_i.*sin.(theta_list), color="black")
+            lines!(ax4, inv_curv2[:, idx], inv_curv2[:, idx+3], color="black")
+        end
+    end
+
+    return fig
+end
+
+
+function plot_parameterized_family(NF::NormalForm_PO)
+    """
+    Auxiliar function to plot the neighboring family with the normal form.
+    """
+    fig = Figure(size = (900, 400))
+    ax = Axis(fig[1, 1], title="Family hodograph", xlabel=L"x_0", ylabel=L"C")
+    ax2 = Axis3(fig[1, 2], title="Parameterized Family", aspect = :data, azimuth = -3*pi/4, elevation = 15*pi/180, 
+        xlabel = L"x", ylabel = L"y", zlabel = L"z")
+
+    djc_list = -0.01:1e-3:0.01
+    xlist = zeros(length(djc_list), 6)
+    for (i, djc) in enumerate(djc_list)
+        xlist[i, :] = NF.x_ref + NF.DX_map([0, 0, 0, 0, djc])
+    end
+
+    djc_show = [-0.01, -0.005, 0.0, 0.005, 0.01]
+    xshow = zeros(5, 6)
+    for (i, djc) in enumerate(djc_show)
+        xshow[i, :] = NF.x_ref + NF.DX_map([0, 0, 0, 0, djc])
+    end
+
+    lines!(ax, xlist[:, 1], NF.c_ref .+ djc_list, color="black")
+    scatter!(ax, xshow[:, 1], NF.c_ref .+ djc_show, color="blue")
+
+    for djc in djc_show
+        p = (NF.u_section)
+        sol = taylorinteg(crtbp_eq!, generic_section, loe2x(NF, [0, 0, 0, 0, djc, 0]), 0.0, 1.5*NF.t_ref, 25, 1e-13, p; maxsteps=30000)
+        t__ = sol.tevents[end]
+
+        prob = ODEProblem(crtbp_eq!, loe2x(NF, [0, 0, 0, 0, djc, 0]), [0, t__])
+        sol = solve(prob, Vern9(), reltol=1e-14, abstol=1e-14)
+        lines!(ax2, sol, idxs=(1,2,3), color="blue", linewidth=2)
+        
+    end
+    lines!(ax2, [NF.x_ref[1], NF.x_ref[1]], [NF.x_ref[2], NF.x_ref[2]], [-0.04, 0.04], color="black", linewidth=0)
+
+    return fig
+end
+
+
+function plot_reference_orbit(NF::NormalForm_PO)
+    """
+    Auxiliar function to plot the reference orbit and the Poincaré section.
+    """
+    fig = Figure(size = (500, 400))
+    ax = Axis3(fig[1, 1], title="Parameterized Family", aspect = :data, azimuth = -3*pi/4, elevation = 15*pi/180, 
+        xlabel = L"x", ylabel = L"y", zlabel = L"z")
+
+    # Plot orbit
+    prob = ODEProblem(crtbp_eq!, NF.x_ref, [0, NF.t_ref])
+    sol = solve(prob, Vern9(), reltol=1e-14, abstol=1e-14)
+    lines!(ax, sol, idxs=(1,2,3), color="black", linewidth=3)
+    scatter!(ax, NF.x_ref[1], NF.x_ref[2], NF.x_ref[3], color="black")
+
+    # In case of planar families
+    lines!(ax, [NF.x_ref[1], NF.x_ref[1]], [NF.x_ref[2], NF.x_ref[2]], [-0.04, 0.04], color="black", linewidth=0)
+
+    # Plot square plane of side 1e-2 representing Poincaré section centered on x_ref 
+    n  = NF.u_section[4:6]; n = n / norm(n)
+    e1 = NF.H[1:3, 1]                     # in-plane basis (position block of H)
+    e2 = NF.H[1:3, 2]
+
+    # center: x_ref projected onto the plane (x_ref is already on it up to roundoff)
+    r0 = NF.x_ref[1:3]
+    h = 5e-2
+    corners = [Point3f(r0 + h * (-e1 - e2)),
+               Point3f(r0 + h * ( e1 - e2)),
+               Point3f(r0 + h * ( e1 + e2)),
+               Point3f(r0 + h * (-e1 + e2))]
+    faces = [1 2 3; 1 3 4]
+    mesh!(ax, corners, faces; color = (:orange, 0.35), transparency = true)
+
+    # outline of the plane
+    outline = push!(copy(corners), corners[1])
+    lines!(ax, outline; color = :orange, linewidth = 2)
+
+    return fig
+end
+
+
+function plot_center_manifold(NF::NormalForm_PO, action::Float64; center_num=1)
+    """
+    Auxiliar function to plot the Center Manifold of a specific action from the normal form.
+    """
+    if NF.spectrum_type == 0
+        println("Orbit has no Center motion.")
+        return nothing
+    elseif (NF.spectrum_type == 1) & (center_num == 2)
+        println("Orbit has only 1 Center motion.")
+        center_num = 1
+    end
+
+    fig = Figure(size = (500, 400))
+    ax = Axis3(fig[1, 1], title="Center Manifold", aspect = :data, azimuth = -3*pi/4, elevation = 15*pi/180, 
+    xlabel = L"x", ylabel = L"y", zlabel = L"z")
+
+    # In case of planar families
+    lines!(ax, [NF.x_ref[1], NF.x_ref[1]], [NF.x_ref[2], NF.x_ref[2]], [-0.04, 0.04], color="black", linewidth=0)
+
+    
+    theta_list = 0:2*pi/20:2*pi
+    N_rings = 100
+    inv_c = zeros(N_rings, length(theta_list), 6)
+    for i in 1:N_rings
+        t0 = time()
+        for (k, t) in enumerate(theta_list)
+            if (NF.spectrum_type == 2) & (center_num == 1)
+                inv_c[i, k, :] = loe2x(NF, [action, t, 0, 0, 0, 2*pi*(i-1)/N_rings])
+            else
+                inv_c[i, k, :] = loe2x(NF, [0, 0, action, t, 0, 2*pi*(i-1)/N_rings])
+            end
+            if i == N_rings
+                if (NF.spectrum_type == 2) & (center_num == 1)
+                    inv_c[i, k, :] = loe2x(NF, [action, t, 0, 0, 0, 0])
+                else
+                    inv_c[i, k, :] = loe2x(NF, [0, 0, action, t, 0, 0])
+                end
+            end
+        end
+    end
+
+    color_matrix = fill(:blue, N_rings, length(theta_list))
+    surface!(ax, inv_c[:, :, 1], inv_c[:, :, 2], inv_c[:, :, 3], color=color_matrix, alpha=0.4, transparency=true)
+
+    # prob = ODEProblem(crtbp_eq!, x_ref, [0, t_ref])
+    prob = ODEProblem(crtbp_eq!, NF.x_ref, [0, NF.t_ref])
+    sol = solve(prob, Vern9(), reltol=1e-14, abstol=1e-14)
+    lines!(ax, sol, idxs=(1,2,3), color="blue", linewidth=3)
+    return fig
+end
+
